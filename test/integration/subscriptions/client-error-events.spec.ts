@@ -13,6 +13,7 @@ import {
     sendRawRequest,
     watchForEvent,
     TOO_LONG_HEADER_VALUE,
+    openRawSocket,
     openRawTlsSocket
 } from "../../test-utils";
 
@@ -137,6 +138,32 @@ describe("Client error subscription", () => {
                 expect(response.statusCode).to.equal(400);
                 expect(response.statusMessage).to.equal("Bad Request");
                 expect(response.tags).to.deep.equal(['client-error:ERR_INVALID_URL']);
+            });
+
+            it("should report unparseable upgrade requests whose connection fails", async () => {
+                // Make sure that even in weird cases, safe error handling gets applied:
+                let errorPromise = getDeferred<ClientError>();
+                await server.on('client-error', (e) => errorPromise.resolve(e));
+
+                const socket = await openRawSocket(server);
+                socket.on('error', () => {});
+                socket.write(
+                    'GET / HTTP/1.1\r\n' +
+                    'Host: example.com:abc\r\n' +
+                    'Connection: Upgrade\r\n' +
+                    'Upgrade: websocket\r\n' +
+                    'Sec-WebSocket-Version: 13\r\n' +
+                    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+                    '\r\n',
+                    () => socket.resetAndDestroy()
+                );
+
+                let clientError = await errorPromise;
+                expect(clientError.errorCode).to.equal("PREPROCESSING_FAILED");
+                expect(clientError.request.method).to.equal("GET");
+
+                // Socket errors that follow the reset are reported asynchronously:
+                await delay(50);
             });
 
             it("should notify for incomplete requests", async () => {

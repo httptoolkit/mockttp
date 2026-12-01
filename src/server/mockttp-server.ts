@@ -961,6 +961,12 @@ export class MockttpServer extends AbstractMockttp implements Mockttp {
     private async handleWebSocket(rawRequest: ExtendedRawRequest, socket: net.Socket, head: Buffer) {
         const emitter = this.eventEmitter;
 
+        // Listen for errors ASAP, as Node stops doing so for us immediately on upgrade
+        socket.on('error', (error) => {
+            console.log('Response error:', this.debug ? error : error.message);
+            socket.destroy();
+        });
+
         const request = this.preprocessRequest(rawRequest, 'websocket', emitter);
         if (request === null) return; // Preprocessing failed - don't handle this
 
@@ -969,11 +975,6 @@ export class MockttpServer extends AbstractMockttp implements Mockttp {
         if (this.recordTraffic || emitter.listenerCount('websocket-request') > 0) {
             request.body.startCapture();
         }
-
-        socket.on('error', (error) => {
-            console.log('Response error:', this.debug ? error : error.message);
-            socket.destroy();
-        });
 
         try {
             let nextRulePromise = this.findMatchingRule(this.webSocketRuleSets, request);
