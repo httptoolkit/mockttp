@@ -1262,6 +1262,28 @@ nodeOnly(() => {
                     expect(response.body.toString()).to.equal("HTTP/1 response");
                 });
 
+                it("should drop connection-specific response trailers", async () => {
+                    await remoteH1Server.forAnyRequest().thenReply(200, "HTTP/1 response", {
+                        'Transfer-Encoding': 'chunked'
+                    }, {
+                        'Keep-Alive': 'timeout=5',
+                        'Transfer-Encoding': 'chunked',
+                        'Upgrade': 'websocket',
+                        'HTTP2-Settings': 'AAMAAABkAARAAAAAAAIAAAAA',
+                        'TE': 'gzip',
+                        'Test-Trailer': 'trailer-value'
+                    });
+                    await server.forAnyRequest().thenPassThrough();
+
+                    const response = await http2ProxyRequest(server, remoteH1Server.url);
+
+                    expect(response.headers[':status']).to.equal(200);
+                    expect(response.body.toString()).to.equal("HTTP/1 response");
+                    expect(_.omit(response.trailers, Object.getOwnPropertySymbols(response.trailers))).to.deep.equal({
+                        'test-trailer': 'trailer-value'
+                    });
+                });
+
                 it("should allow rewriting the request", async () => {
                     await remoteH1Server.forGet().thenReply(200, "HTTP/1 GET response");
                     await remoteH1Server.forPost().thenReply(200, "HTTP/1 POST response");

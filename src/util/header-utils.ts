@@ -306,10 +306,9 @@ export function h2HeadersToH1(h2Headers: RawHeaders, endStream: boolean): RawHea
     return h1Headers;
 }
 
-const H1_ONLY_HEADERS = [
+const H2_FORBIDDEN_HEADERS = [
     'connection',
     'upgrade',
-    'host',
     'http2-settings',
     'keep-alive',
     'proxy-connection',
@@ -317,10 +316,13 @@ const H1_ONLY_HEADERS = [
 ];
 
 /**
- * HTTP/2 forbids various headers entirely (RFC 9113 8.2.2) and Node refuses to send most of them in
- * either direction, so we drop them. TE is allowed, but only as exactly 'trailers'.
+ * HTTP/2 forbids connection-specific headers entirely (RFC 9113 8.2.2) and Node refuses to send
+ * them, as either headers or trailers, so we drop them. They describe HTTP/1 connection details,
+ * which HTTP/2 handles structurally. TE is allowed, but only once, as exactly 'trailers'.
  */
-export function h1HeadersToH2(rawHeaders: RawHeaders): RawHeaders {
+export function dropH2ForbiddenHeaders(rawHeaders: RawHeaders): RawHeaders {
+    let seenTE = false;
+
     return rawHeaders.flatMap(([name, value]): RawHeaders => {
         const lowerName = name.toLowerCase();
 
@@ -328,13 +330,24 @@ export function h1HeadersToH2(rawHeaders: RawHeaders): RawHeaders {
             const acceptsTrailers = value.split(',').some((coding) =>
                 coding.split(';')[0].trim().toLowerCase() === 'trailers'
             );
-            return acceptsTrailers ? [[name, 'trailers']] : [];
+            if (seenTE || !acceptsTrailers) return [];
+            seenTE = true;
+            return [[name, 'trailers']];
         }
 
-        return H1_ONLY_HEADERS.includes(lowerName)
+        return H2_FORBIDDEN_HEADERS.includes(lowerName)
             ? []
             : [[name, value]];
     });
+}
+
+/**
+ * Translate HTTP/1 message headers for HTTP/2, dropping everything that's forbidden there
+ * along with Host, which :authority replaces.
+ */
+export function h1HeadersToH2(rawHeaders: RawHeaders): RawHeaders {
+    return dropH2ForbiddenHeaders(rawHeaders)
+        .filter(([name]) => name.toLowerCase() !== 'host');
 }
 
 // If the user explicitly specifies headers, we tell Node not to handle them,

@@ -14,6 +14,7 @@ import {
     browserOnly,
     getHttp2Response,
     getHttp2Body,
+    http2DirectRequest,
     makeDestroyable,
     cleanup,
     BROKEN_H2_OVER_H2_TUNNELLING,
@@ -430,6 +431,69 @@ nodeOnly(() => {
                 expect(responseBody.toString('utf8')).to.equal("HTTP2 response!");
 
                 await cleanup(client);
+            });
+
+            it("drops HTTP/1-only headers from mock responses", async () => {
+                await server.forGet('/').thenReply(200, "HTTP2 response!", {
+                    'Connection': 'keep-alive',
+                    'Keep-Alive': 'timeout=5',
+                    'Proxy-Connection': 'keep-alive',
+                    'Transfer-Encoding': 'chunked',
+                    'Upgrade': 'websocket',
+                    'HTTP2-Settings': 'AAMAAABkAARAAAAAAAIAAAAA',
+                    'TE': 'gzip',
+                    'Other-Header': 'value'
+                });
+
+                const response = await http2DirectRequest(server, '/');
+
+                expect(response.body.toString('utf8')).to.equal("HTTP2 response!");
+                expect(_.omit(response.headers, Object.getOwnPropertySymbols(response.headers))).to.deep.equal({
+                    ':status': 200,
+                    'other-header': 'value'
+                });
+            });
+
+            it("can send fixed responses with trailers, as for HTTP/1", async () => {
+                const seenResponse = getDeferred<CompletedResponse>();
+                await server.on('response', (res) => seenResponse.resolve(res));
+                await server.forGet('/').thenReply(200, "HTTP2 response!", {
+                    'Transfer-Encoding': 'chunked' // Required to send trailers over HTTP/1
+                }, {
+                    'Keep-Alive': 'timeout=5',
+                    'Test-Trailer': 'trailer-value'
+                });
+
+                const response = await http2DirectRequest(server, '/');
+
+                expect(response.headers[':status']).to.equal(200);
+                expect(response.body.toString('utf8')).to.equal("HTTP2 response!");
+                expect(_.omit(response.trailers, Object.getOwnPropertySymbols(response.trailers))).to.deep.equal({
+                    'test-trailer': 'trailer-value'
+                });
+                expect((await seenResponse).rawTrailers).to.deep.equal([
+                    ['Test-Trailer', 'trailer-value']
+                ]);
+            });
+
+            it("drops HTTP/1-only trailers from callback responses", async () => {
+                await server.forGet('/').thenCallback(() => ({
+                    statusCode: 200,
+                    body: "HTTP2 response!",
+                    trailers: {
+                        'Connection': 'close',
+                        'Keep-Alive': 'timeout=5',
+                        'Test-Trailer': 'trailer-value'
+                    }
+                }));
+
+                const response = await http2DirectRequest(server, '/');
+
+                expect(response.headers[':status']).to.equal(200);
+                expect(response.body.toString('utf8')).to.equal("HTTP2 response!");
+                expect(_.omit(response.trailers, Object.getOwnPropertySymbols(response.trailers))).to.deep.equal({
+                    'test-trailer': 'trailer-value'
+                });
             });
 
             it("exposes HTTP/2 request trailers", async () => {

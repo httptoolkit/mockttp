@@ -1,4 +1,5 @@
 import {
+    dropH2ForbiddenHeaders,
     h1HeadersToH2,
     h2HeadersToH1,
     updateRawHeaders
@@ -146,6 +147,28 @@ describe("Header utils", () => {
             expect(h1HeadersToH2([
                 ['te', 'gzip']
             ])).to.deep.equal([]);
+        });
+
+    });
+
+    describe("dropH2ForbiddenHeaders", () => {
+
+        it("keeps host headers", () => {
+            expect(dropH2ForbiddenHeaders([
+                ['Host', 'example.com']
+            ])).to.deep.equal([
+                ['Host', 'example.com']
+            ]);
+        });
+
+        it("reduces repeated TE headers to a single 'trailers' value", () => {
+            expect(dropH2ForbiddenHeaders([
+                ['TE', 'gzip'],
+                ['te', 'trailers, deflate'],
+                ['TE', 'trailers']
+            ])).to.deep.equal([
+                ['te', 'trailers']
+            ]);
         });
 
     });

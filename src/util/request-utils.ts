@@ -42,7 +42,8 @@ import {
     objectHeadersToFlat,
     objectHeadersToRaw,
     pairFlatRawHeaders,
-    rawHeadersToObject
+    rawHeadersToObject,
+    dropH2ForbiddenHeaders
 } from './header-utils';
 import { isIP } from './ip-utils';
 import {
@@ -82,7 +83,11 @@ export const writeHead = (
 ) => {
     if (isHttp2(response)) {
         // HTTP/2 uses setHeader directly, as H2 writeHead is always flushed
-        const h2Headers = Array.isArray(headers) ? rawHeadersToObject(headers) : headers ?? {};
+        // We transparently drop forbidden headers here, since these can be added by rules aiming
+        // to support both H1 & H2:
+        const h2Headers = rawHeadersToObject(dropH2ForbiddenHeaders(
+            Array.isArray(headers) ? headers : objectHeadersToRaw(headers ?? {})
+        ));
 
         response.statusCode = status;
         for (const [name, value] of Object.entries(h2Headers)) {
@@ -683,6 +688,14 @@ export function trackResponse(
     trackedResponse.addTrailers = function (this: typeof trackedResponse, ...args: any) {
         const trailersArg = args[0];
         writtenTrailers = getHeaderPairsFromArgument(trailersArg);
+
+        if (isHttp2(trackedResponse)) {
+            // Transparently drop H2 forbidden headers, which could come from rules aiming to
+            // handle H1 & H2 with a single configuration. Without this, Node throws.
+            writtenTrailers = dropH2ForbiddenHeaders(writtenTrailers);
+            return originalAddTrailers.call(this, rawHeadersToObject(writtenTrailers));
+        }
+
         return originalAddTrailers.apply(this, args);
     };
 
