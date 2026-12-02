@@ -138,6 +138,22 @@ describe("Callback response handlers", function () {
         expect(await response.text()).to.equal("response body");
     });
 
+    it("should encode an empty string callback body", async () => {
+        await server.forGet("/mocked-endpoint").thenCallback(() => ({
+            statusCode: 200,
+            headers: { 'content-encoding': 'gzip' },
+            body: ''
+        }));
+
+        let response = await fetch(server.urlFor("/mocked-endpoint"));
+
+        expect(response.status).to.equal(200);
+        expect(Object.fromEntries([...response.headers as any])).to.include({
+            'content-encoding': 'gzip'
+        });
+        expect(await response.text()).to.equal("");
+    });
+
     it("should allow returning raw encoded response body data from a callback", async () => {
         await server.forGet("/mocked-endpoint").thenCallback(() => {
             return {

@@ -250,6 +250,34 @@ nodeOnly(() => {
                     expect(response.body).to.equal('');
                 });
 
+                it("should replace bodies when beforeRequest or beforeResponse returns an empty string", async () => {
+                    await targetServer.forPost('/empty-request').thenCallback(async (req) => ({
+                        status: 200,
+                        body: await req.body.getText() === '' ? 'empty' : 'not-empty'
+                    }));
+
+                    await remoteServer.forPost(targetServer.urlFor('/empty-request')).thenPassThrough({
+                        beforeRequest: () => ({ body: '' })
+                    });
+
+                    expect(await request.post(targetServer.urlFor('/empty-request'), {
+                        proxy: remoteServer.urlFor('/'),
+                        body: 'original-body'
+                    })).to.equal('empty');
+
+                    await targetServer.forPost('/empty-response').thenReply(200, 'original-body');
+                    await remoteServer.forPost(targetServer.urlFor('/empty-response')).thenPassThrough({
+                        beforeResponse: () => ({ body: '' })
+                    });
+
+                    const response = await request.post(targetServer.urlFor('/empty-response'), {
+                        proxy: remoteServer.urlFor('/'),
+                        resolveWithFullResponse: true
+                    });
+
+                    expect(response.body).to.equal('');
+                });
+
                 it("should successfully update request & response body JSON", async () => {
                     // Echo the incoming request
                     await targetServer.forAnyRequest().thenCallback(async (req) => ({
