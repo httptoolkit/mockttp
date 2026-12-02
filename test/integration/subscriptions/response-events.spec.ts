@@ -710,6 +710,9 @@ describe("Response body chunk subscriptions", () => {
         // Mildly difficult to do streaming well in browsers, and the above covers the basic
         // functionality, so we just test this node only:
 
+        // Must read the response, or GC can cancel the pending request:
+        const fetchAndRead = (url: string) => fetch(url).then((response) => response.text());
+
         it("should batch many quickly written chunks without losing or reordering data", async () => {
             const dataEvents: BodyData[] = [];
             await server.on('response-body-data', (event) => dataEvents.push(event));
@@ -746,7 +749,7 @@ describe("Response body chunk subscriptions", () => {
             const stream = new PassThrough();
             await server.forGet('/mocked-endpoint').thenStream(200, stream);
 
-            fetch(server.urlFor("/mocked-endpoint"));
+            const responseBody = fetchAndRead(server.urlFor("/mocked-endpoint"));
 
             await delay(25);
             expect(dataEvents).to.deep.equal([]);
@@ -777,6 +780,7 @@ describe("Response body chunk subscriptions", () => {
             expect(dataEvents[2].isEnded).to.equal(true);
             expect(dataEvents[2].eventTimestamp).to.be.greaterThan(dataEvents[1].eventTimestamp);
             expect(dataEvents[2].id).to.equal(dataEvents[0].id);
+            expect(await responseBody).to.equal('helloworld');
         });
 
         it("should batch streamed body chunks", async () => {
@@ -786,7 +790,7 @@ describe("Response body chunk subscriptions", () => {
             const stream = new PassThrough();
             await server.forGet('/mocked-endpoint').thenStream(200, stream);
 
-            fetch(server.urlFor("/mocked-endpoint")).catch(() => {});
+            const responseBody = fetchAndRead(server.urlFor("/mocked-endpoint"));
 
             await delay(25);
             expect(dataEvents).to.deep.equal([]);
@@ -811,6 +815,7 @@ describe("Response body chunk subscriptions", () => {
             expect(dataEvents[1].isEnded).to.equal(true);
             expect(dataEvents[1].eventTimestamp).to.be.greaterThan(dataEvents[0].eventTimestamp);
             expect(dataEvents[1].id).to.equal(dataEvents[0].id);
+            expect(await responseBody).to.equal('helloworld');
         });
 
         it("should batch streamed body chunks but emit immediately on end", async () => {
@@ -820,7 +825,7 @@ describe("Response body chunk subscriptions", () => {
             const stream = new PassThrough();
             await server.forGet('/mocked-endpoint').thenStream(200, stream);
 
-            fetch(server.urlFor("/mocked-endpoint")).catch(() => {});
+            const responseBody = fetchAndRead(server.urlFor("/mocked-endpoint"));
 
             await delay(25);
             expect(dataEvents).to.deep.equal([]);
@@ -837,6 +842,7 @@ describe("Response body chunk subscriptions", () => {
             expect(dataEvents[0].isEnded).to.equal(true);
             expect(dataEvents[0].eventTimestamp).to.be.a('number');
             expect(dataEvents[0].id).to.be.a('string');
+            expect(await responseBody).to.equal('helloworld');
         });
 
         it("should just stop (without ended) if aborted server-side mid-stream", async () => {
@@ -852,7 +858,7 @@ describe("Response body chunk subscriptions", () => {
             const stream = new PassThrough();
             await server.forAnyRequest().thenStream(200, stream);
 
-            fetch(server.urlFor("/mocked-endpoint")).catch(() => {});
+            fetchAndRead(server.urlFor("/mocked-endpoint")).catch(() => {});
 
             await delay(25);
             expect(dataEvents).to.deep.equal([]);
