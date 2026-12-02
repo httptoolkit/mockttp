@@ -1,13 +1,37 @@
 import { Buffer } from 'buffer';
+import { gzipSync } from 'zlib';
 
 import { serializeBuffer } from "../src/serialization/serialization";
 import {
+    deserializeBodyReader,
     withDeserializedCallbackBuffers,
     withSerializedCallbackBuffers
 } from "../src/serialization/body-serialization";
 import { expect } from "./test-utils";
 
 describe("Body serialization", () => {
+
+    it("reads an empty decoded gzip body as empty text", async () => {
+        const body = deserializeBodyReader(
+            serializeBuffer(gzipSync('')),
+            '',
+            undefined,
+            { 'content-encoding': 'gzip' }
+        );
+
+        expect(await body.getText()).to.equal('');
+    });
+
+    it("reads the original body when GraphQL returns a null decoded body", async () => {
+        const body = deserializeBodyReader(
+            serializeBuffer(Buffer.from('plain text')),
+            null,
+            undefined,
+            {}
+        );
+
+        expect(await body.getText()).to.equal('plain text');
+    });
 
     type SerializableInput = Parameters<typeof withSerializedCallbackBuffers>[0];
 
