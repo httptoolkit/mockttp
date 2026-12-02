@@ -66,12 +66,12 @@ export function withDeserializedBodyReader<T extends { headers: Headers, body: C
 
 export function deserializeBodyReader(
     encodedBodyString: string,
-    decodedBodyString: string | undefined,
+    decodedBodyString: string | null | undefined,
     decodingError: string | undefined,
     headers: Headers
 ): CompletedBody {
     const encodedBody = deserializeBuffer(encodedBodyString);
-    const decodedBody = decodedBodyString ? deserializeBuffer(decodedBodyString) : undefined;
+    const decodedBody = typeof decodedBodyString === 'string' ? deserializeBuffer(decodedBodyString) : undefined;
 
     const decoder = !!decodedBody
         // If the server provides a pre-decoded body, we use it.
