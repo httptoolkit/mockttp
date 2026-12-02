@@ -280,8 +280,9 @@ export class ClientServerChannel extends Duplex {
 }
 
 export function serializeBuffer(buffer: Uint8Array): string {
-    // Untyped callers can pass data that's already base64, which has always been sent as-is:
-    if (typeof buffer === 'string') return buffer;
+    if (!ArrayBuffer.isView(buffer)) {
+        throw new TypeError(`Binary data must be a Buffer or Uint8Array, but received ${typeof buffer}`);
+    }
     return encodeBase64(buffer);
 }
 

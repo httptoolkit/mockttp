@@ -65,10 +65,4 @@ describe("Body serialization", () => {
         expect(roundTrip({})).to.deep.equal({ body: undefined, rawBody: undefined });
     });
 
-    it("passes through data that untyped callers have already base64 encoded", () => {
-        const preEncoded: unknown = 'aGk=';
-        expect(serializeBuffer(preEncoded as Buffer)).to.equal('aGk=');
-        expect(serializeBuffer(Buffer.from('hi'))).to.equal('aGk=');
-    });
-
 });
