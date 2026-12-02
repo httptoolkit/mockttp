@@ -108,7 +108,7 @@ export function withSerializedCallbackBuffers<T extends {
 }>(input: T): Replace<T, { body: string | undefined }> {
     let serializedBody: string | undefined;
 
-    if (!input.body) {
+    if (input.body === undefined || input.body === null) {
         serializedBody = undefined;
     } else if (_.isString(input.body)) {
         serializedBody = serializeBuffer(asBuffer(input.body));
