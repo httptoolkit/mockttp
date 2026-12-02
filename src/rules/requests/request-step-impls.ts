@@ -6,7 +6,6 @@ import * as https from 'https';
 
 import _ from 'lodash';
 import * as fs from 'fs/promises';
-import { decode as decodeBase64 } from 'base64-arraybuffer';
 import { Transform } from 'stream';
 import { stripIndent, oneLine } from 'common-tags';
 import { applyPatch as applyJsonPatch } from 'fast-json-patch';
@@ -354,8 +353,8 @@ export class StreamStepImpl extends StreamStep {
 
                 let deserializedEventData = content && (
                     content.type === 'string' ? content.value :
-                    content.type === 'buffer' ? Buffer.from(content.value, 'base64') :
-                    content.type === 'arraybuffer' ? Buffer.from(decodeBase64(content.value)) :
+                    (content.type === 'buffer' || content.type === 'arraybuffer')
+                        ? deserializeBuffer(content.value) :
                     content.type === 'nil' && undefined
                 );
 

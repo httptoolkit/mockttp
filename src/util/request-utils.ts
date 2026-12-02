@@ -33,7 +33,8 @@ import { makePropertyWritable } from './util';
 import { Mutable } from './type-utils';
 import {
     splitBuffer,
-    asBuffer
+    asBuffer,
+    decodeUtf8
 } from './buffer-utils';
 import { StreamCapture } from './stream-capture';
 import {
@@ -225,9 +226,10 @@ export const buildBodyReader = (
             );
         },
         async getText() {
-            return runAsyncOrUndefined(async () =>
-                (await this.getDecodedBuffer())!.toString()
-            );
+            return runAsyncOrUndefined(async () => {
+                const decoded = await this.getDecodedBuffer();
+                return decoded && decodeUtf8(decoded);
+            });
         },
         async getJson<R>() {
             return runAsyncOrUndefined(async () =>

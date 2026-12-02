@@ -1,4 +1,3 @@
-import { Buffer } from 'buffer';
 import * as stream from 'stream';
 
 import _ from 'lodash';
@@ -19,6 +18,7 @@ import { MockedEndpointClient } from "./mocked-endpoint-client";
 import { AdminClient } from './admin-client';
 import { serializeRuleData } from '../rules/rule-serialization';
 import { deserializeBodyReader } from '../serialization/body-serialization';
+import { deserializeBuffer } from '../serialization/serialization';
 import { unreachableCheck } from '@httptoolkit/util';
 
 function normalizeHttpMessage(message: any, event?: SubscribableEvent) {
@@ -72,7 +72,7 @@ function normalizeWebSocketMessage(message: any) {
     message.timingEvents = JSON.parse(message.timingEvents);
 
     // Content is serialized as the raw encoded buffer in base64
-    message.content = Buffer.from(message.content, 'base64');
+    message.content = deserializeBuffer(message.content);
 }
 
 /**
@@ -568,7 +568,7 @@ export class MockttpAdminRequestBuilder {
                     event === 'request-body-data' ||
                     event === 'response-body-data'
                 ) {
-                    data.content = Buffer.from(data.content, 'base64');
+                    data.content = deserializeBuffer(data.content);
                 } else if (event === 'abort') {
                     normalizeHttpMessage(data, event);
                     data.error = data.error ? JSON.parse(data.error) : undefined;
@@ -577,7 +577,7 @@ export class MockttpAdminRequestBuilder {
 
                     // Events may include raw body data buffers, serialized as base64:
                     if (eventData.rawBody !== undefined) {
-                        eventData.rawBody = Buffer.from(eventData.rawBody, 'base64');
+                        eventData.rawBody = deserializeBuffer(eventData.rawBody);
                     }
                 } else {
                     normalizeHttpMessage(data, event);

@@ -1,6 +1,5 @@
 import _ from 'lodash';
 import type * as net from 'net';
-import { encode as encodeBase64 } from 'base64-arraybuffer';
 import { Readable, Transform } from 'stream';
 import {
     Operation as JsonPatchOperation,
@@ -18,7 +17,7 @@ import {
 } from "../../types";
 
 import { Replace } from '../../util/type-utils';
-import { asBuffer } from '../../util/buffer-utils';
+import { asBuffer, asByteView } from '../../util/buffer-utils';
 import { validateHeader } from '../../util/header-utils';
 import { isAbsoluteUrl } from '../../util/url';
 import {
@@ -402,13 +401,13 @@ export class StreamStep extends Serializable implements RequestStepDefinition {
             transform: function (this: Transform, chunk, _encoding, callback) {
                 let serializedEventData: StreamStepEventMessage | false =
                     _.isString(chunk) ? { type: 'string', value: chunk } :
-                    _.isBuffer(chunk) ? { type: 'buffer', value: chunk.toString('base64') } :
+                    _.isBuffer(chunk) ? { type: 'buffer', value: serializeBuffer(chunk) } :
                     (_.isArrayBuffer(chunk) || _.isTypedArray(chunk))
-                        ? { type: 'arraybuffer', value: encodeBase64(chunk) }
+                        ? { type: 'arraybuffer', value: serializeBuffer(asByteView(chunk)) }
                         : _.isNil(chunk) && { type: 'nil' };
 
                 if (!serializedEventData) {
-                    callback(new Error(`Can't serialize streamed value: ${chunk.toString()}. Streaming must output strings, buffers or array buffers`));
+                    return callback(new Error(`Can't serialize streamed value: ${chunk.toString()}. Streaming must output strings, buffers or array buffers`));
                 }
 
                 callback(undefined, <StreamStepMessage> {

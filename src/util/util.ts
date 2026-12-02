@@ -6,7 +6,7 @@ import { Buffer } from 'buffer';
 export function byteLength(input: string | Uint8Array | Buffer) {
     if (typeof input === 'string') {
         return isNode
-            ? Buffer.from(input, 'utf8').byteLength
+            ? Buffer.byteLength(input, 'utf8')
             : new Blob([input]).size;
     } else {
         return input.length;

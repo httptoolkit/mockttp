@@ -4,6 +4,8 @@ import { Duplex } from 'stream';
 import _ from 'lodash';
 
 import { MaybePromise } from '@httptoolkit/util';
+
+import { decodeBase64, encodeBase64 } from '../util/buffer-utils';
 import {
     dereferenceParam,
     isParamReference,
@@ -277,12 +279,14 @@ export class ClientServerChannel extends Duplex {
     }
 }
 
-export function serializeBuffer(buffer: Buffer): string {
-    return buffer.toString('base64');
+export function serializeBuffer(buffer: Uint8Array): string {
+    // Untyped callers can pass data that's already base64, which has always been sent as-is:
+    if (typeof buffer === 'string') return buffer;
+    return encodeBase64(buffer);
 }
 
 export function deserializeBuffer(buffer: string): Buffer {
-    return Buffer.from(buffer, 'base64');
+    return decodeBase64(buffer);
 }
 
 const SERIALIZED_PARAM_REFERENCE = "__mockttp__param__reference__";

@@ -1,11 +1,73 @@
 import { Buffer } from 'buffer';
 import * as stream from 'stream';
 
+import { isNode } from './util';
+
+// Outside Node, Buffer is a pure-JS polyfill. The platform's own APIs are far faster there (and
+// unlike the polyfill, they handle invalid UTF-8 exactly as Node does) so we use those instead
+// wherever they exist. In Node itself, Buffer's native methods are as fast or faster.
+const useBufferPolyfillAlternatives = !isNode;
+
+type Base64Uint8ArrayConstructor = {
+    fromBase64?: (input: string) => Uint8Array
+};
+type Base64Uint8Array = Uint8Array & {
+    toBase64?: () => string
+};
+
+const nativeFromBase64 = useBufferPolyfillAlternatives
+    ? (Uint8Array as Base64Uint8ArrayConstructor).fromBase64
+    : undefined;
+const hasNativeToBase64 = useBufferPolyfillAlternatives &&
+    typeof (Uint8Array.prototype as Base64Uint8Array).toBase64 === 'function';
+
+const utf8Encoder = new TextEncoder();
+// Buffer never strips a BOM, so nor do we:
+const utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+
+// A Buffer for the same memory, with no copying
+const viewAsBuffer = (input: Uint8Array) =>
+    Buffer.isBuffer(input)
+        ? input
+        : Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+
+// The raw bytes behind any binary data, with no copying
+export const asByteView = (input: ArrayBuffer | ArrayBufferView): Uint8Array =>
+    ArrayBuffer.isView(input)
+        ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+        : new Uint8Array(input);
+
+export const encodeUtf8 = (input: string): Buffer =>
+    useBufferPolyfillAlternatives
+        ? viewAsBuffer(utf8Encoder.encode(input))
+        : Buffer.from(input, 'utf8');
+
+export const decodeUtf8 = (input: Uint8Array): string =>
+    utf8Decoder.decode(input);
+
+export const encodeBase64 = (input: Uint8Array): string =>
+    hasNativeToBase64
+        ? (input as Base64Uint8Array).toBase64!()
+        : viewAsBuffer(input).toString('base64');
+
+export const decodeBase64 = (input: string): Buffer => {
+    if (nativeFromBase64) {
+        try {
+            return viewAsBuffer(nativeFromBase64.call(Uint8Array, input));
+        } catch {
+            // Buffer is more lenient (it accepts base64url, and skips invalid characters)
+            // so we fall back to that for anything the strict native parser rejects.
+        }
+    }
+
+    return Buffer.from(input, 'base64');
+};
+
 export const asBuffer = (input: Buffer | Uint8Array | string) =>
     Buffer.isBuffer(input)
         ? input
     : typeof input === "string"
-        ? Buffer.from(input, 'utf8')
+        ? encodeUtf8(input)
     // Is Array:
         : Buffer.from(input);
 

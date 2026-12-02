@@ -1,11 +1,10 @@
 import { Buffer } from 'buffer';
 
 import _ from 'lodash';
-import { encode as encodeBase64 } from 'base64-arraybuffer';
 import { MaybePromise, UnreachableCheck } from '@httptoolkit/util';
 
 import { CompletedBody, Headers } from "../types";
-import { asBuffer } from "../util/buffer-utils";
+import { asBuffer, asByteView } from "../util/buffer-utils";
 import { buildBodyReader, isMockttpBody } from "../util/request-utils";
 import { Replace } from "../util/type-utils";
 
@@ -116,7 +115,7 @@ export function withSerializedCallbackBuffers<T extends {
     } else if (_.isBuffer(input.body)) {
         serializedBody = serializeBuffer(input.body as Buffer);
     } else if (_.isArrayBuffer(input.body) || _.isTypedArray(input.body)) {
-        serializedBody = encodeBase64(input.body as ArrayBuffer);
+        serializedBody = serializeBuffer(asByteView(input.body as ArrayBuffer | ArrayBufferView));
     } else if (isMockttpBody(input.body)) {
         serializedBody = serializeBuffer(asBuffer(input.body.buffer));
     }
@@ -147,10 +146,10 @@ export function withDeserializedCallbackBuffers<T extends {
     return {
         ...input,
         body: input.body !== undefined
-            ? Buffer.from(input.body, 'base64')
+            ? deserializeBuffer(input.body)
             : undefined,
         rawBody: input.rawBody !== undefined
-            ? Buffer.from(input.rawBody, 'base64')
+            ? deserializeBuffer(input.rawBody)
             : undefined
     } as T;
 }
