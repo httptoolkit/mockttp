@@ -819,7 +819,10 @@ export class PassThroughStepImpl extends PassThroughStep {
             method,
             path: `${pathname}${query}`,
             rawHeaders,
-            endStream
+            endStream,
+            pseudoHeaderOrder: clientReq.rawHeaders
+                .map(([name]) => name)
+                .filter((name) => name.startsWith(':'))
         };
 
         // Expose upstream traffic details via rule events:

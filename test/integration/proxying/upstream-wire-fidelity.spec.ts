@@ -428,6 +428,49 @@ nodeOnly(() => {
                 }
             });
 
+            it("sends pseudo-headers in the client's order", async () => {
+                const seenOrders: string[][] = [];
+                const h2Server = makeDestroyable(http2.createSecureServer({ key: caKey, cert: caCert }, (req, res) => {
+                    seenOrders.push(req.rawHeaders.filter((name, i) => i % 2 === 0 && name.startsWith(':')));
+                    res.end();
+                }));
+                await new Promise<void>((resolve) => h2Server.listen(0, '127.0.0.1', resolve));
+                const targetPort = (h2Server.address() as net.AddressInfo).port;
+
+                const pseudoHeaders: Record<string, string> = {
+                    ':method': 'GET',
+                    ':path': '/',
+                    ':scheme': 'https',
+                    ':authority': `127.0.0.1:${targetPort}`
+                };
+                const orders = [
+                    [':method', ':authority', ':scheme', ':path'],
+                    [':scheme', ':path', ':authority', ':method']
+                ];
+
+                try {
+                    server = getLocal({ http2: true });
+                    await server.start();
+                    await server.forAnyRequest().thenPassThrough({
+                        ignoreHostHttpsErrors: ['127.0.0.1']
+                    });
+
+                    const client = http2.connect(server.url, { ca: caCert });
+                    for (const order of orders) {
+                        const request = client.request(
+                            Object.fromEntries(order.map((name) => [name, pseudoHeaders[name]]))
+                        );
+                        await getHttp2Response(request);
+                        await getHttp2Body(request);
+                    }
+                    client.close();
+
+                    expect(seenOrders).to.deep.equal(orders);
+                } finally {
+                    await h2Server.destroy();
+                }
+            });
+
             it("sends a request body for methods that don't usually have one", async () => {
                 const target = await makeH2Target();
                 try {

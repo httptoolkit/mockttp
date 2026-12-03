@@ -28,6 +28,8 @@ export interface UpstreamRequestSpec extends UpstreamRequestHead {
      * so as the request starts, while HTTP/1 shows it in the headers themselves.
      */
     endStream: boolean;
+    /** The order an HTTP/2 client sent its pseudo-headers in, which HTTP/2 upstreams see too. */
+    pseudoHeaderOrder: string[];
 }
 
 export interface UpstreamRequestHooks {

@@ -67,12 +67,23 @@ const getDestinationKey = ({ hostname, port, family, lookup, tlsOptions }: Upstr
 ].join('|');
 
 // Requests here come from HTTP/2 clients, so their headers are valid for HTTP/2 as they are.
-// Node sends headers in object order, so this is the order they reach the server:
-const toH2Headers = ({ method, path, rawHeaders }: UpstreamRequestHead): http2.OutgoingHttpHeaders => ({
-    ':method': method,
-    ':path': path,
-    ...rawHeadersToObject(rawHeaders)
-});
+// Node sends headers in object order, so this is the order they reach the server. Servers can
+// tell clients apart by their pseudo-header order, so those follow the client's own order:
+const toH2Headers = (
+    { method, path, rawHeaders, pseudoHeaderOrder }: UpstreamRequestSpec
+): http2.OutgoingHttpHeaders => {
+    const headers: http2.OutgoingHttpHeaders = {
+        ':method': method,
+        ':path': path,
+        ...rawHeadersToObject(rawHeaders)
+    };
+
+    const orderedPseudoHeaders: http2.OutgoingHttpHeaders = {};
+    for (const name of pseudoHeaderOrder) {
+        if (name in headers) orderedPseudoHeaders[name] = headers[name];
+    }
+    return { ...orderedPseudoHeaders, ...headers };
+};
 
 const toH1Head = (requestSpec: UpstreamRequestSpec): UpstreamRequestHead => ({
     ...requestSpec,
