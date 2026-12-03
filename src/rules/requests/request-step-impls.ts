@@ -99,7 +99,9 @@ import {
 
 import {
     BeforePassthroughRequestRequest,
+    BeforePassthroughRequestHeadersRequest,
     BeforePassthroughResponseRequest,
+    BeforePassthroughResponseHeadersRequest,
     CallbackStep,
     CallbackRequestMessage,
     CallbackRequestResult,
@@ -112,6 +114,10 @@ import {
     PassThroughStep,
     PassThroughStepOptions,
     PassThroughResponse,
+    PassThroughRequestHeaders,
+    PassThroughRequestHeadersResult,
+    PassThroughResponseHeaders,
+    PassThroughResponseHeadersResult,
     RequestStepDefinition,
     RequestTransform,
     ResetConnectionStep,
@@ -140,6 +146,10 @@ export {
     ForwardingOptions,
     PassThroughResponse,
     PassThroughStepOptions,
+    PassThroughRequestHeaders,
+    PassThroughRequestHeadersResult,
+    PassThroughResponseHeaders,
+    PassThroughResponseHeadersResult,
     PassThroughLookupOptions,
     RequestTransform,
     ResponseTransform
@@ -537,6 +547,79 @@ export class PassThroughStepImpl extends PassThroughStep {
 
         // Override the request details, if a transform or callback is specified:
         let reqBodyOverride: Uint8Array | undefined;
+
+        // Header-only hook: runs before any body is read, and before the fixed
+        // transforms or the full-body callback, so it can rewrite the URL
+        // (e.g. to redirect to a mapped IP) without buffering the request body.
+        if (this.beforeRequestHeaders) {
+            const originalHeaders = rawHeadersToObject(rawHeaders);
+            const headerHookResult = await this.beforeRequestHeaders({
+                id: clientReq.id,
+                protocol: protocol.replace(/:$/, ''),
+                method,
+                url: reqUrl,
+                headers: _.cloneDeep(originalHeaders),
+                rawHeaders: _.cloneDeep(rawHeaders),
+                destination: {
+                    hostname,
+                    port: getEffectivePort({ protocol, port })
+                }
+            });
+
+            if (headerHookResult?.url) {
+                if (!isAbsoluteUrl(headerHookResult.url)) {
+                    throw new Error("Overridden request URLs must be absolute");
+                }
+
+                reqUrl = headerHookResult.url;
+
+                const parsedUrl = parseRequestUrl(reqUrl);
+                ({ protocol, port, pathname, search: query } = parsedUrl);
+                hostname = parsedUrl.hostname;
+                hostAddress = hostname;
+            }
+
+            if (headerHookResult?.url || headerHookResult?.headers) {
+                // Merge the returned headers into an object copy, rather than
+                // using updateRawHeaders, so that HTTP/2 pseudoheaders keep their
+                // position at the start of the raw headers list.
+                const updatedHeaders = _.cloneDeep(originalHeaders);
+                const normalizedHookHeaders: Headers = {};
+                for (const [rawKey, value] of Object.entries(headerHookResult?.headers || {})) {
+                    const key = rawKey.toLowerCase();
+                    normalizedHookHeaders[key] = value;
+                    if (value === undefined || value === null) {
+                        delete updatedHeaders[key];
+                    } else {
+                        updatedHeaders[key] = value;
+                    }
+                }
+
+                // Keep Host/:authority consistent with the resulting URL, unless the
+                // hook explicitly set it. Explicit mismatches are expected here (e.g.
+                // keeping the original Host while redirecting to a mapped IP), so we
+                // don't warn about them.
+                const urlLinkedHeaders = isH2Downstream
+                    ? getH2HeadersAfterModification(
+                        reqUrl,
+                        originalHeaders,
+                        normalizedHookHeaders,
+                        { warnOnMismatch: false }
+                    )
+                    : {
+                        host: getHostAfterModification(
+                            reqUrl,
+                            originalHeaders,
+                            normalizedHookHeaders,
+                            { warnOnMismatch: false }
+                        )
+                    };
+
+                Object.assign(updatedHeaders, urlLinkedHeaders);
+
+                rawHeaders = objectHeadersToRaw(updatedHeaders);
+            }
+        }
 
         if (this.transformRequest) {
             const {
@@ -957,6 +1040,40 @@ export class PassThroughStepImpl extends PassThroughStep {
                     serverRawHeaders = h1HeadersToH2(serverRawHeaders);
                 }
 
+                // Header-only response hook: runs before any body is read and before
+                // the fixed transforms or the full-body callback, so status & header
+                // changes never buffer streaming responses.
+                if (this.beforeResponseHeaders) {
+                    const headerHookResult = await this.beforeResponseHeaders({
+                        id: clientReq.id,
+                        statusCode: serverStatusCode,
+                        statusMessage: serverStatusMessage,
+                        httpVersion: serverRes.httpVersion,
+                        headers: rawHeadersToObject(serverRawHeaders),
+                        rawHeaders: _.cloneDeep(serverRawHeaders)
+                    }, {
+                        id: clientReq.id,
+                        protocol: protocol.replace(/:$/, ''),
+                        method,
+                        url: reqUrl,
+                        headers: rawHeadersToObject(rawHeaders),
+                        rawHeaders: _.cloneDeep(rawHeaders),
+                        destination: {
+                            hostname: hostname || 'localhost',
+                            port: effectivePort
+                        }
+                    });
+
+                    if (headerHookResult?.statusCode !== undefined) {
+                        serverStatusCode = headerHookResult.statusCode;
+                        serverStatusMessage = undefined; // Reset to default
+                    }
+
+                    if (headerHookResult?.headers) {
+                        serverRawHeaders = updateRawHeaders(serverRawHeaders, headerHookResult.headers);
+                    }
+                }
+
                 if (this.transformResponse) {
                     const {
                         replaceStatus,
@@ -1356,6 +1473,26 @@ export class PassThroughStepImpl extends PassThroughStep {
             };
         }
 
+        let beforeRequestHeaders: PassThroughStep['beforeRequestHeaders'] | undefined;
+        if (data.hasBeforeRequestHeadersCallback) {
+            beforeRequestHeaders = async (req) => {
+                return channel.request<
+                    BeforePassthroughRequestHeadersRequest,
+                    PassThroughRequestHeadersResult | undefined
+                >('beforeRequestHeaders', { args: [req] });
+            };
+        }
+
+        let beforeResponseHeaders: PassThroughStep['beforeResponseHeaders'] | undefined;
+        if (data.hasBeforeResponseHeadersCallback) {
+            beforeResponseHeaders = async (res, req) => {
+                return channel.request<
+                    BeforePassthroughResponseHeadersRequest,
+                    PassThroughResponseHeadersResult | undefined
+                >('beforeResponseHeaders', { args: [res, req] });
+            };
+        }
+
         // Backward compat for old clients:
         if (data.forwarding && !data.transformRequest?.replaceHost) {
             const [targetHost, setProtocol] = data.forwarding.targetHost.split('://').reverse();
@@ -1370,6 +1507,8 @@ export class PassThroughStepImpl extends PassThroughStep {
         return new PassThroughStep({
             beforeRequest,
             beforeResponse,
+            beforeRequestHeaders,
+            beforeResponseHeaders,
             proxyConfig: deserializeProxyConfig(data.proxyConfig, channel, ruleParams),
             transformRequest: data.transformRequest ? {
                 ...data.transformRequest,
