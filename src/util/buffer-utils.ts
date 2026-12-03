@@ -45,6 +45,14 @@ export const encodeUtf8 = (input: string): Buffer =>
 export const decodeUtf8 = (input: Uint8Array): string =>
     utf8Decoder.decode(input);
 
+// The length of the given data in bytes (not characters) with strings measured as UTF-8
+export const byteLength = (input: string | Uint8Array): number =>
+    typeof input !== 'string'
+        ? input.length
+    : useBufferPolyfillAlternatives
+        ? utf8Encoder.encode(input).length
+        : Buffer.byteLength(input, 'utf8');
+
 export const encodeBase64 = (input: Uint8Array): string =>
     hasNativeToBase64
         ? (input as Base64Uint8Array).toBase64!()

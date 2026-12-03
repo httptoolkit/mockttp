@@ -25,7 +25,7 @@ import {
     RequestWebhookEvents,
     InformationalResponseStep
 } from "./request-step-definitions";
-import { byteLength } from "../../util/util";
+import { byteLength } from "../../util/buffer-utils";
 import { BaseRuleBuilder } from "../base-rule-builder";
 import { MethodMatcher, RegexPathMatcher, FlexiblePathMatcher, WildcardMatcher } from "../matchers";
 

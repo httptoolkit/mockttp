@@ -1,18 +1,3 @@
-import { Buffer } from 'buffer';
-
-// Get the length of the given data in bytes, not characters.
-// If that's a buffer, the length is used raw, but if it's a string
-// it returns the length when encoded as UTF8.
-export function byteLength(input: string | Uint8Array | Buffer) {
-    if (typeof input === 'string') {
-        return isNode
-            ? Buffer.byteLength(input, 'utf8')
-            : new Blob([input]).size;
-    } else {
-        return input.length;
-    }
-}
-
 declare const WorkerGlobalScope: Function | undefined;
 export const isWorker = typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope;
 export const isWeb = typeof Window !== 'undefined' && self instanceof Window;

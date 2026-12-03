@@ -2,6 +2,7 @@ import { Buffer } from 'buffer';
 
 import {
     asByteView,
+    byteLength,
     decodeBase64,
     decodeUtf8,
     encodeBase64,
@@ -79,6 +80,22 @@ describe("Buffer utils", () => {
             const bytes = new Uint8Array([0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a]);
             const words = new Uint16Array(bytes.buffer, 2, 2);
             expect(Array.from(asByteView(words))).to.deep.equal([0x78, 0x56, 0xbc, 0x9a]);
+        });
+
+    });
+
+    describe("byteLength", () => {
+
+        it("measures strings as UTF-8", () => {
+            expect(byteLength('')).to.equal(0);
+            expect(byteLength('abc')).to.equal(3);
+            expect(byteLength(MIXED_TEXT)).to.equal(MIXED_TEXT_HEX.length / 2);
+            expect(byteLength('a\udfffb\ud83c')).to.equal(8);
+        });
+
+        it("measures binary data directly", () => {
+            expect(byteLength(Buffer.from('h\u00e9llo', 'utf8'))).to.equal(6);
+            expect(byteLength(new Uint8Array(4).subarray(1, 3))).to.equal(2);
         });
 
     });

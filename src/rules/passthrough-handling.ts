@@ -16,9 +16,8 @@ import {
     OngoingResponse,
     RawHeaders
 } from '../types';
-import { byteLength } from '../util/util';
 import { nodeVersionSatisfies } from '../util/node-version';
-import { asBuffer } from '../util/buffer-utils';
+import { asBuffer, byteLength } from '../util/buffer-utils';
 import { isIP, isLocalhostAddress, normalizeIP } from '../util/ip-utils';
 import { CachedDns, dnsLookup, DnsLookupFunction } from '../util/dns';
 import { isMockttpBody, encodeBodyBuffer } from '../util/request-utils';
