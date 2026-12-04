@@ -311,12 +311,17 @@ function deriveUrlLinkedHeader(
     originalHeaders: Headers,
     replacementHeaders: Headers | undefined,
     headerName: 'host' | ':authority' | ':scheme',
-    expectedValue: string // The inferred 'correct' value from the URL
+    expectedValue: string, // The inferred 'correct' value from the URL
+    warnOnMismatch = true
 ) {
     const replacementValue = replacementHeaders?.[headerName];
 
     if (replacementValue !== undefined) {
-        if (replacementValue !== expectedValue && replacementValue === originalHeaders[headerName]) {
+        if (
+            warnOnMismatch &&
+            replacementValue !== expectedValue &&
+            replacementValue === originalHeaders[headerName]
+        ) {
             // If you rewrite the URL-based header wrongly, by explicitly setting it to the
             // existing value, we accept it but print a warning. This would be easy to
             // do if you mutate the existing headers, for example, and ignore the host.
@@ -434,13 +439,15 @@ export function applyDestinationTransforms(
 export function getHostAfterModification(
     reqUrl: string,
     originalHeaders: Headers,
-    replacementHeaders: Headers | undefined
+    replacementHeaders: Headers | undefined,
+    options: { warnOnMismatch?: boolean } = {}
 ): string {
     return deriveUrlLinkedHeader(
         originalHeaders,
         replacementHeaders,
         'host',
-        parseRequestUrl(reqUrl).host
+        parseRequestUrl(reqUrl).host,
+        options.warnOnMismatch
     );
 }
 
@@ -461,7 +468,8 @@ export const MODIFIABLE_PSEUDOHEADERS = [
 export function getH2HeadersAfterModification(
     reqUrl: string,
     originalHeaders: Headers,
-    replacementHeaders: Headers | undefined
+    replacementHeaders: Headers | undefined,
+    options: { warnOnMismatch?: boolean } = {}
 ): { [K in typeof MODIFIABLE_PSEUDOHEADERS[number]]: string } {
     const parsedUrl = parseRequestUrl(reqUrl);
 
@@ -470,13 +478,15 @@ export function getH2HeadersAfterModification(
             originalHeaders,
             replacementHeaders,
             ':scheme',
-            parsedUrl.protocol.slice(0, -1)
+            parsedUrl.protocol.slice(0, -1),
+            options.warnOnMismatch
         ),
         ':authority': deriveUrlLinkedHeader(
             originalHeaders,
             replacementHeaders,
             ':authority',
-            parsedUrl.host
+            parsedUrl.host,
+            options.warnOnMismatch
         )
     };
 }

@@ -469,6 +469,52 @@ export interface PassThroughResponse {
     body: CompletedBody;
 }
 
+/**
+ * The request details available before the request body is read, for
+ * beforeRequestHeaders callbacks. This intentionally excludes the body, so
+ * that using the callback never forces the body to be buffered.
+ */
+export interface PassThroughRequestHeaders {
+    id: string;
+    protocol: string;
+    method: string;
+    url: string;
+    headers: Headers;
+    rawHeaders: RawHeaders;
+    destination: { hostname: string; port: number };
+}
+
+export interface PassThroughRequestHeadersResult {
+    /** A replacement absolute URL. The Host/:authority header follows it unless overridden. */
+    url?: string;
+    /**
+     * Headers to merge into the request (undefined values delete headers).
+     * If the URL changes, the original Host/:authority header can be returned
+     * here explicitly to keep the original authority (e.g. for a hosts rewrite).
+     */
+    headers?: Headers;
+}
+
+/**
+ * The response details available before the response body is read, for
+ * beforeResponseHeaders callbacks. This intentionally excludes the body, so
+ * that using the callback never forces the response body to be buffered.
+ */
+export interface PassThroughResponseHeaders {
+    id: string;
+    statusCode: number;
+    statusMessage?: string;
+    httpVersion: string;
+    headers: Headers;
+    rawHeaders: RawHeaders;
+}
+
+export interface PassThroughResponseHeadersResult {
+    statusCode?: number;
+    /** Headers to merge into the response (undefined values delete headers). */
+    headers?: Headers;
+}
+
 export interface PassThroughStepOptions extends PassThroughStepConnectionOptions {
     /**
      * A set of data to automatically transform a request. This includes properties
@@ -499,6 +545,32 @@ export interface PassThroughStepOptions extends PassThroughStepConnectionOptions
      * rule is registered.
      */
     transformResponse?: ResponseTransform;
+
+    /**
+     * A callback that will be passed the request headers & destination, before
+     * the request body is read, and which can return a modified URL and/or
+     * headers. This never consumes the request body, so it can be used on
+     * streaming requests without buffering them.
+     *
+     * Unlike transformRequest and beforeRequest, this can be combined with
+     * either of those: this callback runs first, then any transformRequest
+     * and/or beforeRequest is applied to the result.
+     */
+    beforeRequestHeaders?: (req: PassThroughRequestHeaders) =>
+        MaybePromise<PassThroughRequestHeadersResult | void> | void;
+
+    /**
+     * A callback that will be passed the response status & headers, before
+     * the response body is read, and which can return a modified status code
+     * and/or headers. This never consumes the response body, so streaming
+     * responses (SSE, downloads, etc) are not buffered.
+     *
+     * Unlike transformResponse and beforeResponse, this can be combined with
+     * either of those: this callback runs first, then any transformResponse
+     * and/or beforeResponse is applied to the result.
+     */
+    beforeResponseHeaders?: (res: PassThroughResponseHeaders, req: PassThroughRequestHeaders) =>
+        MaybePromise<PassThroughResponseHeadersResult | void> | void;
 
     /**
      * A callback that will be passed the full request before it is passed through,
@@ -705,6 +777,8 @@ export interface SerializedPassThroughData {
 
     hasBeforeRequestCallback?: boolean;
     hasBeforeResponseCallback?: boolean;
+    hasBeforeRequestHeadersCallback?: boolean;
+    hasBeforeResponseHeadersCallback?: boolean;
 }
 
 /**
@@ -722,6 +796,20 @@ export interface BeforePassthroughResponseRequest {
         Replace<PassThroughResponse, { body: SerializedBody }>,
         Replace<CompletedRequest, { body: SerializedBody }>
     ];
+}
+
+/**
+ * @internal
+ */
+export interface BeforePassthroughRequestHeadersRequest {
+    args: [PassThroughRequestHeaders];
+}
+
+/**
+ * @internal
+ */
+export interface BeforePassthroughResponseHeadersRequest {
+    args: [PassThroughResponseHeaders, PassThroughRequestHeaders];
 }
 
 /**
@@ -750,6 +838,11 @@ export class PassThroughStep extends Serializable implements RequestStepDefiniti
     public readonly beforeResponse?: (res: PassThroughResponse, req: CompletedRequest) =>
         MaybePromise<CallbackResponseResult | void> | void;
 
+    public readonly beforeRequestHeaders?: (req: PassThroughRequestHeaders) =>
+        MaybePromise<PassThroughRequestHeadersResult | void> | void;
+    public readonly beforeResponseHeaders?: (res: PassThroughResponseHeaders, req: PassThroughRequestHeaders) =>
+        MaybePromise<PassThroughResponseHeadersResult | void> | void;
+
     public readonly proxyConfig?: ProxyConfig;
 
     public readonly lookupOptions?: PassThroughLookupOptions;
@@ -774,6 +867,12 @@ export class PassThroughStep extends Serializable implements RequestStepDefiniti
         this.extraCACertificates = options.additionalTrustedCAs || [];
 
         this.clientCertificateHostMap = options.clientCertificateHostMap || {};
+
+        // Header-only callbacks are independent of the fixed transforms and the
+        // full-body callbacks: they run first, and never read the body, so any
+        // combination is safe. See the option docs for the exact ordering.
+        this.beforeRequestHeaders = options.beforeRequestHeaders;
+        this.beforeResponseHeaders = options.beforeResponseHeaders;
 
         if (options.beforeRequest && options.transformRequest && !_.isEmpty(options.transformRequest)) {
             throw new Error("Request callbacks and fixed transforms are mutually exclusive");
@@ -913,6 +1012,26 @@ export class PassThroughStep extends Serializable implements RequestStepDefiniti
             });
         }
 
+        if (this.beforeRequestHeaders) {
+            channel.onRequest<
+                BeforePassthroughRequestHeadersRequest,
+                PassThroughRequestHeadersResult | undefined
+            >('beforeRequestHeaders', async (req) => {
+                const result = await this.beforeRequestHeaders!(req.args[0]);
+                return result ?? undefined;
+            });
+        }
+
+        if (this.beforeResponseHeaders) {
+            channel.onRequest<
+                BeforePassthroughResponseHeadersRequest,
+                PassThroughResponseHeadersResult | undefined
+            >('beforeResponseHeaders', async (req) => {
+                const result = await this.beforeResponseHeaders!(req.args[0], req.args[1]);
+                return result ?? undefined;
+            });
+        }
+
         return {
             type: this.type,
             ...this.transformRequest?.replaceHost ? {
@@ -1004,7 +1123,9 @@ export class PassThroughStep extends Serializable implements RequestStepDefiniti
                     : undefined,
             } : undefined,
             hasBeforeRequestCallback: !!this.beforeRequest,
-            hasBeforeResponseCallback: !!this.beforeResponse
+            hasBeforeResponseCallback: !!this.beforeResponse,
+            hasBeforeRequestHeadersCallback: !!this.beforeRequestHeaders,
+            hasBeforeResponseHeadersCallback: !!this.beforeResponseHeaders
         };
     }
 }

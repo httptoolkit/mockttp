@@ -600,6 +600,27 @@ nodeOnly(() => {
                 expect(response.body.toString('utf8')).to.equal("Real HTTP/2 response");
             });
 
+            it("can rewrite request & response headers and status with header-only hooks", async () => {
+                await server.forAnyRequest().thenPassThrough({
+                    ignoreHostHttpsErrors: ['localhost'],
+                    beforeRequestHeaders: (req) => ({
+                        headers: { ...req.headers, 'x-request-hook': 'yes' }
+                    }),
+                    beforeResponseHeaders: (res) => ({
+                        statusCode: 201,
+                        headers: { ...res.headers, 'x-response-hook': 'yes' }
+                    })
+                });
+
+                const response = await http2ProxyRequest(server, `https://localhost:${targetPort}`);
+
+                const receivedHeaders = JSON.parse(response.headers['received-headers'] as string);
+                expect(receivedHeaders['x-request-hook']).to.equal('yes');
+                expect(response.headers[':status']).to.equal(201);
+                expect(response.headers['x-response-hook']).to.equal('yes');
+                expect(response.body.toString('utf8')).to.equal("Real HTTP/2 response");
+            });
+
             it("can replace an HTTP/2 request body with an empty string", async () => {
                 await server.forAnyRequest().thenPassThrough({
                     ignoreHostHttpsErrors: ['localhost'],
