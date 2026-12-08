@@ -1139,8 +1139,14 @@ ${await this.suggestRule(request)}`
     // request data, or sends totally invalid gibberish. Only called for HTTP/1.1 errors.
     private handleInvalidHttp1Request(
         error: Error & { code?: string, rawPacket?: Buffer, badRequest?: ExtendedRawRequest },
-        socket: net.Socket
+        socket: net.Socket & { _httpMessage?: http.ServerResponse | null }
     ) {
+        // EOF in parser during request is an abort - this is handled elsewhere.
+        if (error.code === 'HPE_INVALID_EOF_STATE' && socket._httpMessage) {
+            socket.destroy();
+            return;
+        }
+
         const emitter = this.eventEmitter;
         if (socket[ClientErrorInProgress]) {
             // For subsequent errors on the same socket, accumulate packet data (linked to the socket)

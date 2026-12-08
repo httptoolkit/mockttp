@@ -514,6 +514,8 @@ describe("Abort subscriptions", () => {
         it("should be sent when a request is aborted before completion", async () => {
             let wasRequestSeen = false;
             await server.on('request', (r) => { wasRequestSeen = true; });
+            let wasClientErrorSeen = false;
+            await server.on('client-error', () => { wasClientErrorSeen = true; });
 
             let seenAbortPromise = getDeferred<AbortedRequest>();
             await server.on('abort', (r) => seenAbortPromise.resolve(r));
@@ -527,6 +529,7 @@ describe("Abort subscriptions", () => {
             expect(seenAbort.error).to.equal(undefined); // Client abort, not an error
             expect(seenAbort.tags).to.deep.equal([]);
             expect(wasRequestSeen).to.equal(false);
+            expect(wasClientErrorSeen).to.equal(false);
         });
 
         it("should include the client's error if it resets the connection", async () => {
