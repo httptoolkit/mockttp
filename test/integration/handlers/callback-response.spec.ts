@@ -154,6 +154,28 @@ describe("Callback response handlers", function () {
         expect(await response.text()).to.equal("");
     });
 
+    nodeOnly(() => { // Browsers can't read the raw encoded body
+        it("should send an empty string callback body in its encoded form", async () => {
+            await server.forGet("/mocked-endpoint").thenCallback(() => ({
+                statusCode: 200,
+                headers: { 'content-encoding': 'gzip' },
+                body: ''
+            }));
+
+            const rawBody = await new Promise<Buffer>((resolve, reject) => {
+                http.get(server.urlFor("/mocked-endpoint"), (res) => {
+                    const chunks: Buffer[] = [];
+                    res.on('data', (chunk) => chunks.push(chunk));
+                    res.on('end', () => resolve(Buffer.concat(chunks)));
+                    res.on('error', reject);
+                }).on('error', reject);
+            });
+
+            expect(rawBody.length).to.be.greaterThan(0);
+            expect(zlib.gunzipSync(rawBody).toString()).to.equal('');
+        });
+    });
+
     it("should allow returning raw encoded response body data from a callback", async () => {
         await server.forGet("/mocked-endpoint").thenCallback(() => {
             return {

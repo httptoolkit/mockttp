@@ -207,7 +207,7 @@ async function writeResponseFromCallback(
         validateCustomHeaders({}, result.headers);
     }
 
-    if (result.body && !result.rawBody) {
+    if (result.body != null && !result.rawBody) {
         // RawBody takes priority if both are set (useful for backward compat) but if not then
         // the body is automatically encoded to match the content-encoding header.
         result.rawBody = await encodeBodyBuffer(

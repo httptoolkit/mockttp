@@ -85,6 +85,21 @@ nodeOnly(() => {
                 expect(response2).to.equal("calls: 2");
             });
 
+            it("should send an empty string callback body in its encoded form", async () => {
+                await remoteServer.forGet("/mocked-endpoint").thenCallback(() => ({
+                    statusCode: 200,
+                    headers: { 'content-encoding': 'gzip' },
+                    body: ''
+                }));
+
+                const rawBody: Buffer = await request.get(remoteServer.urlFor("/mocked-endpoint"), {
+                    encoding: null
+                });
+
+                expect(rawBody.length).to.be.greaterThan(0);
+                expect(zlib.gunzipSync(rawBody).toString()).to.equal('');
+            });
+
             describe("proxying to a remote server", () => {
                 const targetServer = getLocal();
 
