@@ -59,6 +59,10 @@ export function startH2Exchange(
 ): UpstreamExchange {
     hooks.onSocket(socket);
 
+    const cancel = () => stream.close(http2.constants.NGHTTP2_CANCEL);
+    hooks.signal.addEventListener('abort', cancel, { once: true });
+    stream.once('close', () => hooks.signal.removeEventListener('abort', cancel));
+
     stream.on('headers', (headers, _flags, rawHeaders) => {
         const statusCode = Number(headers[':status']);
         if (statusCode >= 100 && statusCode < 200) {

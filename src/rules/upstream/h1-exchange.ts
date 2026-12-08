@@ -29,12 +29,17 @@ export function startH1Exchange(
         method: head.method,
         path: head.path,
         headers: flattenPairedRawHeaders(head.rawHeaders),
-        setDefaultHeaders: false,
-        signal: hooks.signal
+        setDefaultHeaders: false
     };
     const request = protocol === 'https:'
         ? https.request(options)
         : http.request(options);
+
+    // We cancel manually, with no error, rather than passing through the signal, which
+    // would expose all passthrough-abort errors as Node AbortErr.
+    const cancel = () => request.destroy();
+    hooks.signal.addEventListener('abort', cancel, { once: true });
+    request.once('close', () => hooks.signal.removeEventListener('abort', cancel));
 
     request.on('socket', hooks.onSocket);
 

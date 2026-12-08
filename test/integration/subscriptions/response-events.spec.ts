@@ -1,6 +1,7 @@
 import _ from 'lodash';
 import { PassThrough } from 'stream';
 import * as http from 'http';
+import * as https from 'https';
 import * as zlib from 'zlib';
 
 import {
@@ -475,6 +476,39 @@ describe("Abort subscriptions", () => {
     });
 
     nodeOnly(() => {
+        it("should be sent with the rule's error when an HTTPS response is reset by beforeResponse", async () => {
+            const httpsServer = getLocal({
+                https: {
+                    keyPath: './test/fixtures/test-ca.key',
+                    certPath: './test/fixtures/test-ca.pem'
+                }
+            });
+            await httpsServer.start();
+
+            try {
+                let seenAbortPromise = getDeferred<AbortedRequest>();
+                await httpsServer.on('abort', (r) => seenAbortPromise.resolve(r));
+
+                await httpsServer.forGet('/mocked-endpoint').thenPassThrough({
+                    transformRequest: {
+                        setProtocol: 'http',
+                        replaceHost: { targetHost: `localhost:${remoteServer.port}` }
+                    },
+                    beforeResponse: () => 'reset'
+                });
+
+                https.get(httpsServer.urlFor('/mocked-endpoint'), {
+                    rejectUnauthorized: false
+                }).on('error', () => {});
+
+                let seenAbort = await seenAbortPromise;
+                expect(seenAbort.error!.message).to.equal('Connection reset intentionally by rule');
+                expect(seenAbort.tags).to.include('passthrough-error:E_RULE_BRES_RESET');
+            } finally {
+                await httpsServer.stop();
+            }
+        });
+
         it("should be sent when a request is aborted before completion", async () => {
             let wasRequestSeen = false;
             await server.on('request', (r) => { wasRequestSeen = true; });

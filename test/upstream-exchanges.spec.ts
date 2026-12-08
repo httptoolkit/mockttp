@@ -196,7 +196,7 @@ nodeOnly(() => {
                 abortController.abort();
 
                 const error = await getRejection(exchange.response);
-                expect(error.name).to.equal('AbortError');
+                expect(error).to.have.property('code', 'ECONNRESET');
             });
 
         });

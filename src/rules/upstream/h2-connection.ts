@@ -71,7 +71,7 @@ export class H2Connection {
         hooks: UpstreamRequestHooks,
         endStream: boolean
     ): UpstreamExchange {
-        const stream = this.session.request(headers, { signal: hooks.signal, endStream });
+        const stream = this.session.request(headers, { endStream });
 
         this.activeStreams.add(stream);
         this.session.ref();

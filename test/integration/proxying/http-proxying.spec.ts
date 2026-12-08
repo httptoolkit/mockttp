@@ -1536,6 +1536,10 @@ nodeOnly(() => {
                     'downstreamAborted',
                     true
                 );
+                expect(passthroughAbort?.eventData).to.have.nested.property(
+                    'error.code',
+                    'ECONNRESET'
+                );
             });
 
             it('should gracefully handle client connection getting closed in the middle of the body', async () => {
