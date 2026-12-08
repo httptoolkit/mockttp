@@ -849,9 +849,7 @@ export class PassThroughStepImpl extends PassThroughStep {
         const upstreamFailure = (e: ErrorLike & { causedByUpstreamError?: boolean }) => {
             // Node rejects requests it can't send with TypeErrors: that's our failure, not upstream's
             if (e instanceof TypeError) return e;
-            // Once the client has gone, upstream errors just reflect us cancelling the request:
-            if (downstreamAbort.signal.aborted) e = downstreamAbort.signal.reason;
-            else e.causedByUpstreamError = true;
+            e.causedByUpstreamError = true;
 
             if (options.emitEventCallback && !reportedUpstreamFailure) {
                 reportedUpstreamFailure = true;
@@ -1103,6 +1101,8 @@ export class PassThroughStepImpl extends PassThroughStep {
                             });
                         }
 
+                        // This is us ending the connection, which mustn't be taken for the client leaving:
+                        downstreamAbort.stop();
                         if (modifiedRes === 'close') {
                             clientSocket.end();
                         } else if (modifiedRes === 'reset') {
@@ -1271,33 +1271,32 @@ export class PassThroughStepImpl extends PassThroughStep {
             }
         })().catch(reject)
         ).catch((e: ErrorLike & { causedByUpstreamError?: boolean }) => {
-            // With the client gone there's nobody to send a failure to, so it's only ever an abort:
-            if (downstreamAbort.signal.aborted) e = downstreamAbort.signal.reason;
+            // With the client gone there's nobody to send a failure to, so it's only ever an abort.
+            // Whatever that did to the upstream request is covered by the passthrough-abort event.
+            if (downstreamAbort.signal.aborted) throw downstreamAbort.signal.reason;
 
             clientRes.tags.push(...buildUpstreamErrorTags(e));
 
-            if (e.causedByUpstreamError) {
-                if (this.simulateConnectionErrors) {
-                    // The upstream socket failed: forcibly break the downstream stream to match. This could
-                    // happen due to a reset, TLS or DNS failures, or anything - but critically it's a
-                    // connection-level issue, so we try to create connection issues downstream.
-                    resetOrDestroy(clientReq);
+            // Anything but an upstream failure is our own, and is handled as thrown:
+            if (!e.causedByUpstreamError) throw e;
 
-                    // Aggregate errors can be thrown if multiple (IPv4/6) addresses were tested. Note that
-                    // AggregateError only exists in Node 15+. If that happens, we need to combine errors:
-                    const errorMessage = typeof AggregateError !== 'undefined' && (e instanceof AggregateError)
-                        ? e.errors.map(e => e.message).join(', ')
-                        : (e.message ?? e.code ?? e);
-
-                    throw new AbortError(`Upstream connection error: ${errorMessage}`, e.code || 'E_MIRRORED_FAILURE');
-                } else {
-                    e.statusCode = 502;
-                    e.statusMessage = 'Error communicating with upstream server';
-                    throw e;
-                }
-            } else {
+            if (!this.simulateConnectionErrors) {
+                e.statusCode = 502;
+                e.statusMessage = 'Error communicating with upstream server';
                 throw e;
             }
+
+            // The upstream socket failed: forcibly break the downstream stream to match. This could
+            // happen due to a reset, TLS or DNS failures, or anything - but critically it's a
+            // connection-level issue, so we try to create connection issues downstream.
+            resetOrDestroy(clientReq);
+
+            // Aggregate errors can be thrown if multiple (IPv4/6) addresses were tested, so we combine them:
+            const errorMessage = (e instanceof AggregateError)
+                ? e.errors.map(e => e.message).join(', ')
+                : (e.message ?? e.code ?? e);
+
+            throw new AbortError(`Upstream connection error: ${errorMessage}`, e.code || 'E_MIRRORED_FAILURE');
         }).finally(downstreamAbort.stop);
     }
 

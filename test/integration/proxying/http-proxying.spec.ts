@@ -1527,6 +1527,7 @@ nodeOnly(() => {
 
                 const proxyAbort = await proxyAbortPromise;
                 expect(proxyAbort.error).to.equal(undefined); // Client abort, not an error
+                expect(proxyAbort.tags).to.deep.equal([]);
 
                 const isAbortEvent = ({ eventType }: RuleEvent) => eventType === 'passthrough-abort';
                 await pollUntil(() => ruleEvents.some(isAbortEvent));
@@ -1534,10 +1535,6 @@ nodeOnly(() => {
                 expect(passthroughAbort?.eventData).to.have.property(
                     'downstreamAborted',
                     true
-                );
-                expect(passthroughAbort?.eventData).to.have.nested.property(
-                    'error.code',
-                    'E_DOWNSTREAM_ABORT'
                 );
             });
 
