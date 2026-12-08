@@ -1,7 +1,9 @@
 import _ from 'lodash';
 import { PassThrough } from 'stream';
+import * as net from 'net';
 import * as http from 'http';
 import * as https from 'https';
+import * as http2 from 'http2';
 import * as zlib from 'zlib';
 
 import {
@@ -523,7 +525,53 @@ describe("Abort subscriptions", () => {
             let seenAbort = await seenAbortPromise;
             expect(seenAbort.timingEvents.bodyReceivedTimestamp).to.equal(undefined);
             expect(seenAbort.error).to.equal(undefined); // Client abort, not an error
+            expect(seenAbort.tags).to.deep.equal([]);
             expect(wasRequestSeen).to.equal(false);
+        });
+
+        it("should include the client's error if it resets the connection", async () => {
+            let seenAbortPromise = getDeferred<AbortedRequest>();
+            await server.on('abort', (r) => seenAbortPromise.resolve(r));
+            await server.forGet('/mocked-endpoint').thenTimeout();
+
+            const socket = net.connect(server.port, 'localhost');
+            socket.on('error', () => {});
+            socket.write('GET /mocked-endpoint HTTP/1.1\r\nHost: localhost\r\n\r\n');
+            await server.on('request', () => socket.resetAndDestroy());
+
+            let seenAbort = await seenAbortPromise;
+            expect(seenAbort.error!.code).to.equal('ECONNRESET');
+            expect(seenAbort.tags).to.deep.equal(['client-error:ECONNRESET']);
+        });
+
+        it("should be sent without an error if an HTTP/2 request is cancelled mid-body", async () => {
+            const h2Server = getLocal({
+                http2: true,
+                https: {
+                    keyPath: './test/fixtures/test-ca.key',
+                    certPath: './test/fixtures/test-ca.pem'
+                }
+            });
+            await h2Server.start();
+            const client = http2.connect(h2Server.url, { rejectUnauthorized: false });
+
+            try {
+                let seenAbortPromise = getDeferred<AbortedRequest>();
+                await h2Server.on('abort', (r) => seenAbortPromise.resolve(r));
+                await h2Server.forPost('/mocked-endpoint').thenTimeout();
+
+                const request = client.request({ ':method': 'POST', ':path': '/mocked-endpoint' });
+                request.on('error', () => {});
+                request.write('partial body');
+                await h2Server.on('request-initiated', () => request.close(http2.constants.NGHTTP2_CANCEL));
+
+                let seenAbort = await seenAbortPromise;
+                expect(seenAbort.error).to.equal(undefined); // Client abort, not an error
+                expect(seenAbort.tags).to.deep.equal([]);
+            } finally {
+                client.destroy();
+                await h2Server.stop();
+            }
         });
 
         it("should be sent without an error when a proxied request is aborted mid-response", async () => {

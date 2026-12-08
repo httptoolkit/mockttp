@@ -325,6 +325,11 @@ export interface CompletedBody {
 export type InitiatedRequest = Request;
 
 export interface AbortedRequest extends InitiatedRequest {
+    /**
+     * Why the request was aborted, if it wasn't just the client going away: either the
+     * error reported by the client's connection (tagged as `client-error:<code>`) or the
+     * reason that Mockttp ended the request itself.
+     */
     error?: {
         name?: string;
         code?: string;

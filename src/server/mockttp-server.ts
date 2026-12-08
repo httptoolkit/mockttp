@@ -789,11 +789,33 @@ export class MockttpServer extends AbstractMockttp implements Mockttp {
         }
 
         let result: 'responded' | 'aborted' | null = null;
+
+        // Track local abort errors (from rule or mirrored error) vs client errors. When reporting
+        // abort events, ours take priority - we don't want to report the subsequent client failure.
+        let ourAbortError: Error | undefined;
+        let clientError: ErrorLike | undefined;
+
+        const clientConnection: EventEmitter = isHttp2(rawRequest) ? rawRequest.stream : rawRequest.socket;
+        const onClientConnectionError = (error: ErrorLike) => {
+            // Node 27+ reports inbound stream cancellation like this - we consider that as a clean close:
+            if (error.code !== 'ERR_HTTP2_STREAM_ABORTED') clientError ??= error;
+        };
+        clientConnection.on('error', onClientConnectionError);
+        rawResponse.once('close', () => clientConnection.off('error', onClientConnectionError));
+
         const abort = (error?: Error) => {
             if (result === null) {
                 result = 'aborted';
+                ourAbortError ??= error;
                 request.timingEvents.abortedTimestamp = now();
-                this.announceAbortAsync(emitter, request, error);
+
+                // The reason for an abort can arrive just after it, so defer reporting:
+                setImmediate(() => {
+                    if (!ourAbortError && clientError) {
+                        request.tags.push(`client-error:${clientError.code || 'UNKNOWN'}`);
+                    }
+                    this.announceAbortAsync(emitter, request, ourAbortError ?? clientError);
+                });
             }
         }
         request.once('aborted', abort);
@@ -869,8 +891,10 @@ export class MockttpServer extends AbstractMockttp implements Mockttp {
             result ||= 'responded';
         } catch (e) {
             if (e instanceof AbortError) {
-                // The client giving up isn't a failure of ours, so that's an abort with no error:
-                abort(e.code === 'E_DOWNSTREAM_ABORT' ? undefined : e);
+                // The client giving up isn't a failure of ours. Anything else is, even if ending
+                // the connection ourselves was already seen as an abort before we got here.
+                if (e.code !== 'E_DOWNSTREAM_ABORT') ourAbortError ??= e;
+                abort();
                 response.destroy(e);
 
                 if (this.debug) {
