@@ -216,6 +216,7 @@ export const MockttpSchema = gql`
         rawHeaders: Json!
 
         error: Json
+        closeCode: Int
     }
 
     type InitiatedResponse {

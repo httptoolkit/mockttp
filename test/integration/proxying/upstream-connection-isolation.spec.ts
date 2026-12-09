@@ -7,7 +7,7 @@ import * as http from 'http';
 import * as https from 'https';
 import * as http2 from 'http2';
 
-import { getLocal, Mockttp } from "../../..";
+import { getLocal, Mockttp, AbortedRequest } from "../../..";
 import { isLocalIPv6Available } from "../../../src/util/socket-util";
 import { startTestProxy, TestProxy } from "../../fixtures/test-connect-proxy";
 import {
@@ -658,6 +658,14 @@ nodeOnly(() => {
                     });
                     const client = http2.connect(server.url, { ca: caCert });
 
+                    const aborts: AbortedRequest[] = [];
+                    await server.on('abort', (abort) => aborts.push(abort));
+                    const upstreamAborts: Array<{ closeCode?: number }> = [];
+                    await server.on('rule-event', (event) => {
+                        if (event.eventType !== 'passthrough-abort') return;
+                        upstreamAborts.push(event.eventData as { closeCode?: number });
+                    });
+
                     const idBefore = await h2Get(client);
 
                     const stalled = client.request({ ':path': '/slow' });
@@ -671,6 +679,13 @@ nodeOnly(() => {
                     expect(resetCodes).to.deep.equal([http2.constants.NGHTTP2_CANCEL]);
                     expect(await h2Get(client)).to.equal(idBefore);
                     expect(sessionCount).to.equal(1);
+
+                    // Both sides report the cancellation, with the code used:
+                    await pollUntil(() => aborts.length === 1 && upstreamAborts.length === 1);
+                    expect(aborts[0].error).to.equal(undefined);
+                    expect(aborts[0].tags).to.deep.equal([]);
+                    expect(aborts[0].closeCode).to.equal(http2.constants.NGHTTP2_CANCEL);
+                    expect(upstreamAborts[0].closeCode).to.equal(http2.constants.NGHTTP2_CANCEL);
 
                     await cleanup(client);
                 } finally {

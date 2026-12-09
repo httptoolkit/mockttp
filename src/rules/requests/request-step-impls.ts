@@ -846,7 +846,7 @@ export class PassThroughStepImpl extends PassThroughStep {
         // If the upstream fails, for any reason, we need to fire an event to any rule
         // listeners who might be present (although only the first time)
         let reportedUpstreamFailure = false;
-        const upstreamFailure = (e: ErrorLike & { causedByUpstreamError?: boolean }) => {
+        const upstreamFailure = (e: ErrorLike & { causedByUpstreamError?: boolean, closeCode?: number }) => {
             // Node rejects requests it can't send with TypeErrors: that's our failure, not upstream's
             if (e instanceof TypeError) return e;
             e.causedByUpstreamError = true;
@@ -864,7 +864,8 @@ export class PassThroughStepImpl extends PassThroughStep {
                         code: e.code,
                         message: e.message,
                         stack: e.stack
-                    }
+                    },
+                    closeCode: e.closeCode
                 });
             }
             return e;

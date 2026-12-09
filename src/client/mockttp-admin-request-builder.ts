@@ -408,6 +408,7 @@ export class MockttpAdminRequestBuilder {
                     tags
 
                     error
+                    ${this.schema.typeHasField('AbortedRequest', 'closeCode') ? 'closeCode' : ''}
                 }
             }`,
             'tls-passthrough-opened': gql`subscription OnTlsPassthroughOpened {
@@ -572,6 +573,7 @@ export class MockttpAdminRequestBuilder {
                 } else if (event === 'abort') {
                     normalizeHttpMessage(data, event);
                     data.error = data.error ? JSON.parse(data.error) : undefined;
+                    data.closeCode = data.closeCode ?? undefined;
                 } else if (event === 'rule-event') {
                     const { eventData } = data;
 

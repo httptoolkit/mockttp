@@ -8,6 +8,7 @@ import {
     objectHeadersToFlat,
     pairFlatRawHeaders
 } from '../../util/header-utils';
+import { getHttp2CloseCode } from '../../util/request-utils';
 import type {
     UpstreamExchange,
     UpstreamRequestHooks,
@@ -58,6 +59,7 @@ export function startH2Exchange(
     hooks: UpstreamRequestHooks
 ): UpstreamExchange {
     hooks.onSocket(socket);
+    const { session } = stream;
 
     const cancel = () => stream.close(http2.constants.NGHTTP2_CANCEL);
     hooks.signal.addEventListener('abort', cancel, { once: true });
@@ -94,7 +96,8 @@ export function startH2Exchange(
         });
 
         // Until the response head arrives failures reject the exchange, then they fail its body:
-        const fail = (error: Error) => {
+        const fail = (error: Error & { code?: string, closeCode?: number }) => {
+            error.closeCode = getHttp2CloseCode(stream, session, error);
             if (body) body.destroy(error);
             else reject(error);
         };

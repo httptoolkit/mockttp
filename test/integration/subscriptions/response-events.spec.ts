@@ -379,6 +379,7 @@ describe("Abort subscriptions", () => {
             seenRequest.rawHeaders.find(([key]) => key === 'Host')
         ).to.deep.equal(['Host', `localhost:${server.port}`]); // Uppercase header name!
         expect(seenAbort.error).to.equal(undefined); // Client abort, not an error
+        expect(seenAbort.closeCode).to.equal(undefined);
     });
 
     it("should be sent when a request is aborted during an intentional timeout", async () => {
@@ -547,7 +548,7 @@ describe("Abort subscriptions", () => {
             expect(seenAbort.tags).to.deep.equal(['client-error:ECONNRESET']);
         });
 
-        it("should be sent without an error if an HTTP/2 request is cancelled mid-body", async () => {
+        it("should include the code of an HTTP/2 reset, with an error unless it's a clean cancel", async () => {
             const h2Server = getLocal({
                 http2: true,
                 https: {
@@ -563,14 +564,36 @@ describe("Abort subscriptions", () => {
                 await h2Server.on('abort', (r) => seenAbortPromise.resolve(r));
                 await h2Server.forPost('/mocked-endpoint').thenTimeout();
 
-                const request = client.request({ ':method': 'POST', ':path': '/mocked-endpoint' });
-                request.on('error', () => {});
-                request.write('partial body');
-                await h2Server.on('request-initiated', () => request.close(http2.constants.NGHTTP2_CANCEL));
+                let request: http2.ClientHttp2Stream;
+                let abortRequest = () => request.close(http2.constants.NGHTTP2_CANCEL);
+                await h2Server.on('request-initiated', () => abortRequest());
+                const sendRequest = () => {
+                    request = client.request({ ':method': 'POST', ':path': '/mocked-endpoint' });
+                    request.on('error', () => {});
+                    request.write('partial body');
+                };
 
+                sendRequest();
                 let seenAbort = await seenAbortPromise;
                 expect(seenAbort.error).to.equal(undefined); // Client abort, not an error
                 expect(seenAbort.tags).to.deep.equal([]);
+                expect(seenAbort.closeCode).to.equal(http2.constants.NGHTTP2_CANCEL);
+
+                seenAbortPromise = getDeferred<AbortedRequest>();
+                abortRequest = () => request.close(http2.constants.NGHTTP2_INTERNAL_ERROR);
+                sendRequest();
+                seenAbort = await seenAbortPromise;
+                expect(seenAbort.error!.code).to.equal('ERR_HTTP2_STREAM_ERROR');
+                expect(seenAbort.tags).to.deep.equal(['client-error:ERR_HTTP2_STREAM_ERROR']);
+                expect(seenAbort.closeCode).to.equal(http2.constants.NGHTTP2_INTERNAL_ERROR);
+
+                // Losing the whole connection isn't a reset, although Node gives its streams a code:
+                seenAbortPromise = getDeferred<AbortedRequest>();
+                abortRequest = () => client.destroy();
+                sendRequest();
+                seenAbort = await seenAbortPromise;
+                expect(seenAbort.error).to.equal(undefined);
+                expect(seenAbort.closeCode).to.equal(undefined);
             } finally {
                 client.destroy();
                 await h2Server.stop();

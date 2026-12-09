@@ -128,6 +128,22 @@ export function isHttp2(
         ('stream' in message && 'createPushResponse' in message); // H2 response
 }
 
+/**
+ * The HTTP/2 error code that really closed a stream: from a reset of the stream itself, or
+ * from a GOAWAY (which arrives as a session error). When a connection is lost any other way
+ * Node closes each stream with a code of its own that was never sent, which we ignore.
+ */
+export function getHttp2CloseCode(
+    stream: http2.Http2Stream,
+    session: http2.Http2Session | undefined, // Streams drop this once closed, so it's passed separately
+    error?: { code?: string }
+): number | undefined {
+    const isConnectionLost = !session || session.destroyed || session.socket?.destroyed;
+    return (!isConnectionLost || error?.code === 'ERR_HTTP2_SESSION_ERROR')
+        ? stream.rstCode
+        : undefined;
+}
+
 export async function encodeBodyBuffer(buffer: Uint8Array, headers: Headers | RawHeaders) {
     const contentEncoding = getHeaderValue(headers, 'content-encoding');
 

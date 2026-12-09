@@ -276,6 +276,7 @@ nodeOnly(() => {
 
                 const error = await getRejection(exchange.response);
                 expect(error).to.have.property('code', 'ERR_HTTP2_STREAM_ERROR');
+                expect(error).to.have.property('closeCode', http2.constants.NGHTTP2_INTERNAL_ERROR);
             });
 
             it("rejects the response if the stream closes cleanly before a response arrives", async () => {

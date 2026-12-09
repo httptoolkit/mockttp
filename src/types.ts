@@ -336,6 +336,13 @@ export interface AbortedRequest extends InitiatedRequest {
         message?: string;
         stack?: string;
     };
+    /**
+     * The protocol error code sent on the wire to close the request, if there was one:
+     * from a reset of the request's stream (by either side) or from the client closing
+     * the whole connection with an error. This is the raw code for the request's HTTP
+     * version (e.g. an HTTP/2 RST_STREAM or GOAWAY code) and is never set for HTTP/1.
+     */
+    closeCode?: number;
 }
 
 // Internal & external representation of a fully completed HTTP request

@@ -18,6 +18,7 @@ import { ErrorLike, isErrorLike, UnreachableCheck } from '@httptoolkit/util';
 
 import {
     InitiatedRequest,
+    AbortedRequest,
     OngoingRequest,
     CompletedRequest,
     OngoingResponse,
@@ -77,6 +78,7 @@ import {
     buildInitiatedResponse,
     preprocessRequest,
     isHttp2,
+    getHttp2CloseCode,
     ExtendedRawRequest
 } from "../util/request-utils";
 import { asBuffer } from "../util/buffer-utils";
@@ -418,7 +420,7 @@ export class MockttpServer extends AbstractMockttp implements Mockttp {
     public on(event: 'response-information', callback: (info: InformationalResponse) => void): Promise<void>;
     public on(event: 'response-body-data', callback: (req: BodyData) => void): Promise<void>;
     public on(event: 'response', callback: (req: CompletedResponse) => void): Promise<void>;
-    public on(event: 'abort', callback: (req: InitiatedRequest) => void): Promise<void>;
+    public on(event: 'abort', callback: (req: AbortedRequest) => void): Promise<void>;
     public on(event: 'websocket-request', callback: (req: CompletedRequest) => void): Promise<void>;
     public on(event: 'websocket-accepted', callback: (req: CompletedResponse) => void): Promise<void>;
     public on(event: 'websocket-message-received', callback: (req: WebSocketMessage) => void): Promise<void>;
@@ -685,7 +687,12 @@ export class MockttpServer extends AbstractMockttp implements Mockttp {
         });
     }
 
-    private async announceAbortAsync(emitter: EventEmitter, request: OngoingRequest, abortError?: ErrorLike) {
+    private async announceAbortAsync(
+        emitter: EventEmitter,
+        request: OngoingRequest,
+        abortError?: ErrorLike,
+        closeCode?: number
+    ) {
         setImmediate(() => {
             const req = buildInitiatedRequest(request);
             req.timingEvents = { ...req.timingEvents };
@@ -696,7 +703,8 @@ export class MockttpServer extends AbstractMockttp implements Mockttp {
                     code: abortError.code,
                     message: abortError.message,
                     stack: abortError.stack
-                } : undefined
+                } : undefined,
+                closeCode
             }));
         });
     }
@@ -795,13 +803,22 @@ export class MockttpServer extends AbstractMockttp implements Mockttp {
         let ourAbortError: Error | undefined;
         let clientError: ErrorLike | undefined;
 
-        const clientConnection: EventEmitter = isHttp2(rawRequest) ? rawRequest.stream : rawRequest.socket;
+        const clientStream = isHttp2(rawRequest) ? rawRequest.stream : undefined;
+        const clientSession = clientStream?.session;
+        let closeCode: number | undefined;
+
+        const clientConnection: EventEmitter = clientStream ?? rawRequest.socket;
         const onClientConnectionError = (error: ErrorLike) => {
             // Node 27+ reports inbound stream cancellation like this - we consider that as a clean close:
             if (error.code !== 'ERR_HTTP2_STREAM_ABORTED') clientError ??= error;
+            if (clientStream) closeCode ??= getHttp2CloseCode(clientStream, clientSession, error);
         };
         clientConnection.on('error', onClientConnectionError);
         rawResponse.once('close', () => clientConnection.off('error', onClientConnectionError));
+
+        if (clientStream) {
+            rawRequest.once('aborted', () => { closeCode = getHttp2CloseCode(clientStream, clientSession); });
+        }
 
         const abort = (error?: Error) => {
             if (result === null) {
@@ -814,7 +831,7 @@ export class MockttpServer extends AbstractMockttp implements Mockttp {
                     if (!ourAbortError && clientError) {
                         request.tags.push(`client-error:${clientError.code || 'UNKNOWN'}`);
                     }
-                    this.announceAbortAsync(emitter, request, ourAbortError ?? clientError);
+                    this.announceAbortAsync(emitter, request, ourAbortError ?? clientError, closeCode);
                 });
             }
         }
