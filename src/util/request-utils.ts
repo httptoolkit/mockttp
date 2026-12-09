@@ -210,6 +210,11 @@ export const isMockttpBody = (body: any): body is CompletedBody => {
 
 type BodyDecoder = (buffer: Buffer, headers: Headers) => MaybePromise<Buffer>;
 
+export function extractMultipartBoundary(contentType: string): string | undefined {
+    const match = contentType.match(/;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i);
+    return match?.[1] ?? match?.[2];
+}
+
 export const buildBodyReader = (
     body: Buffer,
     headers: Headers,
@@ -250,7 +255,7 @@ export const buildBodyReader = (
                 const contentType = headers["content-type"];
                 if (!contentType?.includes("multipart/form-data")) return;
 
-                const boundary = contentType.match(/;\s*boundary=(\S+)/);
+                const boundary = extractMultipartBoundary(contentType);
 
                 // https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type#boundary
                 // `boundary` is required for multipart entities.
@@ -259,7 +264,7 @@ export const buildBodyReader = (
                 const decoded = await this.getDecodedBuffer();
                 if (!decoded) return;
 
-                return multipart.parse(decoded, boundary[1]);
+                return multipart.parse(decoded, boundary);
             });
         },
         async getFormData(): Promise<querystring.ParsedUrlQuery | undefined> {

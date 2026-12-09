@@ -15,7 +15,7 @@ import {
     normalizeUrl,
     parseQueryString
 } from '../util/url';
-import { waitForCompletedRequest } from '../util/request-utils';
+import { extractMultipartBoundary, waitForCompletedRequest } from '../util/request-utils';
 import { Serializable, ClientServerChannel } from "../serialization/serialization";
 import { MockttpDeserializationOptions } from "../rules/rule-deserialization";
 import { SerializedBody, withDeserializedBodyReader, withSerializedBodyReader } from '../serialization/body-serialization';
@@ -402,10 +402,10 @@ export class MultipartFormDataMatcher extends Serializable implements RequestMat
         if (!contentType) return false;
         if (!contentType.includes("multipart/form-data")) return false;
 
-        const boundary = contentType.match(/;\s*boundary=(\S+)/);
+        const boundary = extractMultipartBoundary(contentType);
         if (!boundary) return false;
 
-        const parsedBody = multipart.parse(await request.body.asDecodedBuffer(), boundary[1]);
+        const parsedBody = multipart.parse(await request.body.asDecodedBuffer(), boundary);
 
         return this.matchConditions.every((condition) => {
             const expectedContent = typeof condition.content === 'string'

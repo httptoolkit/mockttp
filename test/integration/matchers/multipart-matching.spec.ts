@@ -199,4 +199,56 @@ describe("Multipart form data matching", function () {
             }),
         })).not.to.have.responseText("matched");
     });
+
+    it("should match requests with a quoted boundary parameter", async () => {
+        await server.forPost("/")
+            .withMultipartForm(
+                { name: 'text-field', content: "text content" }
+            )
+            .thenReply(200, "matched");
+
+        const boundary = "----QuotedBoundary123";
+        const body = [
+            `--${boundary}`,
+            'Content-Disposition: form-data; name="text-field"',
+            '',
+            'text content',
+            `--${boundary}--`,
+            ''
+        ].join('\r\n');
+
+        return expect(fetch(server.url, {
+            method: 'POST',
+            headers: {
+                'Content-Type': `multipart/form-data; boundary="${boundary}"`
+            },
+            body
+        })).to.have.responseText("matched");
+    });
+
+    it("should match requests with a boundary followed by other parameters", async () => {
+        await server.forPost("/")
+            .withMultipartForm(
+                { name: 'text-field', content: "text content" }
+            )
+            .thenReply(200, "matched");
+
+        const boundary = "----TrailingParamBoundary";
+        const body = [
+            `--${boundary}`,
+            'Content-Disposition: form-data; name="text-field"',
+            '',
+            'text content',
+            `--${boundary}--`,
+            ''
+        ].join('\r\n');
+
+        return expect(fetch(server.url, {
+            method: 'POST',
+            headers: {
+                'Content-Type': `multipart/form-data; boundary=${boundary}; charset=utf-8`
+            },
+            body
+        })).to.have.responseText("matched");
+    });
 });

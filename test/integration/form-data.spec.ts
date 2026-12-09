@@ -127,5 +127,33 @@ describe("Body getXFormData methods", () => {
             expect(requests.length).to.equal(1);
             expect(await requests[0].body.getUrlEncodedFormData()).to.equal(undefined);
         });
+
+        it("should parse multipart form data with a quoted boundary and trailing parameters", async () => {
+            const endpoint = await server.forPost("/mocked-endpoint").thenReply(200);
+
+            const boundary = "----QuotedBoundary456";
+            const body = [
+                `--${boundary}`,
+                'Content-Disposition: form-data; name="field"',
+                '',
+                'value',
+                `--${boundary}--`,
+                ''
+            ].join('\r\n');
+
+            await fetch(server.urlFor("/mocked-endpoint"), {
+                method: "POST",
+                headers: {
+                    "Content-Type": `multipart/form-data; boundary="${boundary}"; charset=utf-8`
+                },
+                body
+            });
+
+            const requests = await endpoint.getSeenRequests();
+            expect(requests.length).to.equal(1);
+            expect(await requests[0].body.getMultipartFormData()).to.deep.equal([
+                { name: 'field', data: Buffer.from('value') }
+            ]);
+        });
     });
 });
