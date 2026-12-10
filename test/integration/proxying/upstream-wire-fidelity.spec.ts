@@ -305,6 +305,7 @@ nodeOnly(() => {
                 method: string | undefined;
                 endedWithHeaders: boolean;
                 body: string;
+                trailer?: string;
             }
 
             // Records how each request was framed, as well as what it contained
@@ -321,6 +322,7 @@ nodeOnly(() => {
 
                     stream.setEncoding('utf8');
                     stream.on('data', (data: string) => { request.body += data; });
+                    stream.on('trailers', (trailers) => { request.trailer = trailers['x-trailer'] as string; });
                     stream.on('end', () => {
                         stream.respond({ ':status': 200 });
                         stream.end('ok');
@@ -340,8 +342,10 @@ nodeOnly(() => {
                 targetPort: number,
                 method: string,
                 send: (request: http2.ClientHttp2Stream) => void,
-                options?: http2.ClientSessionRequestOptions
+                options?: http2.ClientSessionRequestOptions,
+                headers?: http2.OutgoingHttpHeaders
             ) {
+                await server?.stop();
                 server = getLocal({ http2: true });
                 await server.start();
                 await server.forAnyRequest().thenPassThrough({
@@ -353,7 +357,8 @@ nodeOnly(() => {
                     ':method': method,
                     ':path': '/',
                     ':scheme': 'https',
-                    ':authority': `127.0.0.1:${targetPort}`
+                    ':authority': `127.0.0.1:${targetPort}`,
+                    ...headers
                 }, options);
                 send(request);
 
@@ -468,6 +473,28 @@ nodeOnly(() => {
                     expect(seenOrders).to.deep.equal(orders);
                 } finally {
                     await h2Server.destroy();
+                }
+            });
+
+            it("forwards request trailers, if the client declared them", async () => {
+                const target = await makeH2Target();
+                const sendWithTrailers = (request: http2.ClientHttp2Stream) => {
+                    request.once('wantTrailers', () => request.sendTrailers({ 'x-trailer': 'value' }));
+                    request.end('body');
+                };
+                try {
+                    await sendH2Request(target.port, 'POST', sendWithTrailers, { waitForTrailers: true }, {
+                        'trailer': 'x-trailer'
+                    });
+                    // Undeclared trailers are dropped, as waiting for them would change other requests' framing:
+                    await sendH2Request(target.port, 'POST', sendWithTrailers, { waitForTrailers: true });
+
+                    expect(target.requests).to.deep.equal([
+                        { method: 'POST', endedWithHeaders: false, body: 'body', trailer: 'value' },
+                        { method: 'POST', endedWithHeaders: false, body: 'body' }
+                    ]);
+                } finally {
+                    await target.destroy();
                 }
             });
 

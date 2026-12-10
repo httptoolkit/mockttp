@@ -46,7 +46,7 @@ export interface UpstreamRequestHooks {
 export interface UpstreamExchange {
     /** The caller writes the request body here, and ends it. */
     requestBody: Writable;
-    /** Absent when the protocol in use can't send request trailers. */
+    /** Absent when trailers can't be sent: for HTTP/2, unless the request declared them. */
     addTrailers: ((rawTrailers: RawHeaders) => void) | undefined;
     /** Rejects if the exchange fails before a response head arrives. */
     response: Promise<UpstreamResponse>;

@@ -1247,7 +1247,7 @@ export class PassThroughStepImpl extends PassThroughStep {
                 if (exchange.addTrailers) {
                     exchange.addTrailers(clientReq.rawTrailers);
                 } else {
-                    console.warn('Not forwarding request trailers - not yet supported for HTTP/2');
+                    console.warn('Not forwarding request trailers to HTTP/2, as they were not declared in a Trailer header');
                 }
             };
             // This has to be above the pipe setup below, or we end the stream before adding the

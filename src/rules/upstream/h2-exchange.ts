@@ -6,7 +6,8 @@ import { CustomError } from '@httptoolkit/util';
 import {
     flattenPairedRawHeaders,
     objectHeadersToFlat,
-    pairFlatRawHeaders
+    pairFlatRawHeaders,
+    rawHeadersToObject
 } from '../../util/header-utils';
 import { getHttp2CloseCode } from '../../util/request-utils';
 import type {
@@ -51,14 +52,23 @@ function relayResponseBody(stream: http2.ClientHttp2Stream) {
 
 /**
  * Present an HTTP/2 request stream as an exchange. The stream is both the request body
- * and, once the response head arrives, the response body.
+ * and, once the response head arrives, the response body. A stream opened with
+ * `waitForTrailers` takes trailers, sent once the body ends.
  */
 export function startH2Exchange(
     stream: http2.ClientHttp2Stream,
     socket: net.Socket,
-    hooks: UpstreamRequestHooks
+    hooks: UpstreamRequestHooks,
+    waitForTrailers = false
 ): UpstreamExchange {
     hooks.onSocket(socket);
+
+    let addTrailers: UpstreamExchange['addTrailers'];
+    if (waitForTrailers) {
+        let requestTrailers: http2.OutgoingHttpHeaders = {};
+        stream.once('wantTrailers', () => stream.sendTrailers(requestTrailers));
+        addTrailers = (rawTrailers) => { requestTrailers = rawHeadersToObject(rawTrailers); };
+    }
     const { session } = stream;
 
     const cancel = () => stream.close(http2.constants.NGHTTP2_CANCEL);
@@ -113,7 +123,7 @@ export function startH2Exchange(
 
     return {
         requestBody: stream,
-        addTrailers: undefined,
+        addTrailers,
         response
     };
 }

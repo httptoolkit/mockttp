@@ -71,7 +71,10 @@ export class H2Connection {
         hooks: UpstreamRequestHooks,
         endStream: boolean
     ): UpstreamExchange {
-        const stream = this.session.request(headers, { endStream });
+        // Trailers can only be sent if we wait for them, which adds an empty DATA frame to the
+        // end of the body if none arrive, so we only wait for those the client declared:
+        const waitForTrailers = !endStream && headers['trailer'] !== undefined;
+        const stream = this.session.request(headers, { endStream, waitForTrailers });
 
         this.activeStreams.add(stream);
         this.session.ref();
@@ -80,7 +83,7 @@ export class H2Connection {
             if (this.activeStreams.size === 0) this.session.unref();
         });
 
-        return startH2Exchange(stream, this.socket, hooks);
+        return startH2Exchange(stream, this.socket, hooks, waitForTrailers);
     }
 
     onClose(callback: () => void): void {
