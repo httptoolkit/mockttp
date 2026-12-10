@@ -33,6 +33,7 @@ interface Destination {
 }
 
 const DEFAULT_CONNECTION_WAIT_LIMIT = 3000;
+const DEFAULT_CONNECTION_TIMEOUT = 10000;
 
 const DEFAULT_ALPN_PROTOCOLS = ['h2', 'http/1.1'];
 
@@ -108,17 +109,24 @@ function waitUpTo(promise: Promise<void>, ms: number, signal: AbortSignal): Prom
 }
 
 /**
- * Controls one connection attempt, which is aborted along with the pool. It's also abandoned
- * if it outlasts the time limit and the request that wanted it has gone. Until then, the
- * connection is worth finishing for other requests, but after that it has probably stalled.
+ * Controls one connection attempt, which is aborted along with the pool, or if it hasn't
+ * connected within the timeout. It's also abandoned if it outlasts the time limit and the
+ * request that wanted it has gone. Until then, the connection is worth finishing for other
+ * requests, but after that it has probably stalled.
  */
-function controlAttempt(poolSignal: AbortSignal, requestSignal: AbortSignal, timeLimit: number) {
+function controlAttempt(
+    poolSignal: AbortSignal,
+    requestSignal: AbortSignal,
+    timeLimit: number,
+    timeout: number
+) {
     const controller = new AbortController();
     const attempt = {
         signal: controller.signal,
         abandoned: false,
         release: () => {
             clearTimeout(timer);
+            clearTimeout(timeoutTimer);
             poolSignal.removeEventListener('abort', abortWithPool);
             requestSignal.removeEventListener('abort', abandonIfUnwanted);
         }
@@ -138,6 +146,11 @@ function controlAttempt(poolSignal: AbortSignal, requestSignal: AbortSignal, tim
         abandonIfUnwanted();
     }, timeLimit);
     requestSignal.addEventListener('abort', abandonIfUnwanted, { once: true });
+
+    const timeoutTimer = setTimeout(() => controller.abort(new CustomError(
+        `Upstream connection timed out after ${timeout}ms`,
+        { code: 'ETIMEDOUT' }
+    )), timeout);
 
     return attempt;
 }
@@ -159,8 +172,12 @@ export class AutoProtocolPool {
      * @param connectionWaitLimit How long (in ms) a request waits for a connection that
      * another request is opening, and how long a connection can take once the request
      * that wanted it has gone.
+     * @param connectionTimeout How long (in ms) a connection can take to be ready for requests.
      */
-    constructor(private readonly connectionWaitLimit = DEFAULT_CONNECTION_WAIT_LIMIT) {}
+    constructor(
+        private readonly connectionWaitLimit = DEFAULT_CONNECTION_WAIT_LIMIT,
+        private readonly connectionTimeout = DEFAULT_CONNECTION_TIMEOUT
+    ) {}
 
     async send(requestSpec: UpstreamRequestSpec, hooks: UpstreamRequestHooks): Promise<UpstreamExchange> {
         hooks.signal.throwIfAborted();
@@ -225,7 +242,12 @@ export class AutoProtocolPool {
         hooks: UpstreamRequestHooks
     ): Promise<UpstreamExchange> {
         this.lifetime.signal.throwIfAborted();
-        const attempt = controlAttempt(this.lifetime.signal, hooks.signal, this.connectionWaitLimit);
+        const attempt = controlAttempt(
+            this.lifetime.signal,
+            hooks.signal,
+            this.connectionWaitLimit,
+            this.connectionTimeout
+        );
 
         const firstUse = this.connect(destination, requestSpec, attempt.signal).then((connection) => {
             try {

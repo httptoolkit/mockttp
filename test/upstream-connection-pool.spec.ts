@@ -413,6 +413,16 @@ nodeOnly(() => {
                 expect(await waitingRequest).to.deep.equal({ statusCode: 200, body: 'h2' });
             });
 
+            it("fails its request once it reaches the connection timeout", async () => {
+                pool.destroy();
+                pool = new AutoProtocolPoolClass(undefined, 100);
+                const port = await startStallingServer();
+
+                const error = await getRejection(pool.send(makeRequestSpec(port), makeHooks()));
+                expect(error).to.have.property('code', 'ETIMEDOUT');
+                await pollUntil(() => serverSockets[0].destroyed);
+            });
+
             it("aborts it when the pool is destroyed", async () => {
                 const port = await startStallingServer();
 
