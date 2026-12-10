@@ -2,6 +2,8 @@ import * as http2 from 'http2';
 import type * as tls from 'tls';
 import { CustomError } from '@httptoolkit/util';
 
+import { nodeVersionSatisfies } from '../../util/node-version';
+import type { Http2ConnectionProfile } from '../../util/socket-extensions';
 import { awaitReady } from './await-ready';
 import { startH2Exchange } from './h2-exchange';
 import type { UpstreamExchange, UpstreamRequestHooks } from './upstream-exchange';
@@ -14,11 +16,37 @@ const SESSION_SETTINGS: http2.Settings = {
 };
 const CONNECTION_WINDOW_SIZE = 32 * 1024 * 1024;
 
-// Options that Node supports for clients, but its typings don't declare
-const UNTYPED_SESSION_OPTIONS: { connectionWindowSize: number, strictSingleValueFields: boolean } = {
-    connectionWindowSize: CONNECTION_WINDOW_SIZE,
-    strictSingleValueFields: false
-};
+const DEFAULT_WINDOW_SIZE = 65535;
+const UNLIMITED = 2 ** 32 - 1;
+
+// Node 27 sends its own initial window size unless it's given one:
+const SENDS_DEFAULT_WINDOW_SIZE = nodeVersionSatisfies('>=27');
+
+/**
+ * The settings to send to copy a client's own. Node reports every setting, not just those
+ * the client sent, so we send the ones that differ from the protocol's defaults, which is
+ * what clients send in practice. Windows are never smaller than the default, so that an
+ * unusual client can't stall the upstream connection.
+ */
+function getMirroredSettings({ settings: client }: Http2ConnectionProfile): http2.Settings {
+    const settings: http2.Settings & { customSettings?: Record<number, number> } = {};
+    if (client.headerTableSize !== 4096) settings.headerTableSize = client.headerTableSize;
+    if (client.enablePush === false) settings.enablePush = false;
+    if (client.maxConcurrentStreams !== UNLIMITED) settings.maxConcurrentStreams = client.maxConcurrentStreams;
+
+    const initialWindowSize = Math.max(client.initialWindowSize ?? 0, DEFAULT_WINDOW_SIZE);
+    if (initialWindowSize !== DEFAULT_WINDOW_SIZE || SENDS_DEFAULT_WINDOW_SIZE) {
+        settings.initialWindowSize = initialWindowSize;
+    }
+
+    if (client.maxFrameSize !== 16384) settings.maxFrameSize = client.maxFrameSize;
+    if (client.maxHeaderListSize !== UNLIMITED) settings.maxHeaderListSize = client.maxHeaderListSize;
+    if (client.enableConnectProtocol) settings.enableConnectProtocol = true;
+
+    const { customSettings } = client as { customSettings?: Record<number, number> };
+    if (customSettings && Object.keys(customSettings).length) settings.customSettings = customSettings;
+    return settings;
+}
 
 /**
  * One established HTTP/2 connection, carrying as many concurrent requests as the server
@@ -29,20 +57,43 @@ export class H2Connection {
     /**
      * Start a session on a socket that negotiated HTTP/2. This resolves once the server's
      * settings arrive, since until then we don't know how many streams it will accept.
+     *
+     * Given a client's connection profile, the session copies its settings and window.
      */
-    static async open(socket: tls.TLSSocket, origin: string, signal: AbortSignal): Promise<H2Connection> {
+    static async open(
+        socket: tls.TLSSocket,
+        origin: string,
+        signal: AbortSignal,
+        clientProfile?: Http2ConnectionProfile
+    ): Promise<H2Connection> {
+        const settings = clientProfile ? getMirroredSettings(clientProfile) : SESSION_SETTINGS;
+        const connectionWindowSize = clientProfile
+            ? Math.max(clientProfile.connectionWindowSize, DEFAULT_WINDOW_SIZE)
+            : CONNECTION_WINDOW_SIZE;
+
+        // Options that Node supports for clients, but its typings don't declare:
+        const untypedOptions = { connectionWindowSize, strictSingleValueFields: false };
         const session = http2.connect(origin, {
             createConnection: () => socket,
-            settings: SESSION_SETTINGS,
-            ...UNTYPED_SESSION_OPTIONS
+            settings,
+            ...untypedOptions
         });
+
+        // With push left enabled to match the client, we still refuse anything pushed:
+        if (settings.enablePush !== false) {
+            session.on('stream', (pushed: http2.ClientHttp2Stream) => {
+                // Closing it with this code makes the stream fail, which we expect:
+                pushed.on('error', () => {});
+                pushed.close(http2.constants.NGHTTP2_REFUSED_STREAM);
+            });
+        }
 
         await awaitReady(session, 'remoteSettings', signal, () => new CustomError(
             'Upstream HTTP/2 session closed before sending its settings',
             { code: 'ERR_HTTP2_INVALID_SESSION' }
         ));
         // We also set this after connect(), to handle Node versions that don't support the option:
-        session.setLocalWindowSize(CONNECTION_WINDOW_SIZE);
+        session.setLocalWindowSize(connectionWindowSize);
         return new H2Connection(session, socket);
     }
 

@@ -51,6 +51,7 @@ import {
     requireSocketResetSupport,
     resetOrDestroy
 } from '../../util/socket-util';
+import { Http2ClientProfile } from '../../util/socket-extensions';
 import { applyMatchReplace, deserializeMatchReplaceConfiguration } from '../match-replace';
 import {
     ClientServerChannel,
@@ -822,7 +823,10 @@ export class PassThroughStepImpl extends PassThroughStep {
             endStream,
             pseudoHeaderOrder: clientReq.rawHeaders
                 .map(([name]) => name)
-                .filter((name) => name.startsWith(':'))
+                .filter((name) => name.startsWith(':')),
+            http2Profile: this.mirrorHttp2Fingerprint && isHttp2(clientReq)
+                ? clientReq.stream.session?.[Http2ClientProfile]
+                : undefined
         };
 
         // Expose upstream traffic details via rule events:
@@ -1419,6 +1423,7 @@ export class PassThroughStepImpl extends PassThroughStep {
             lookupOptions: data.lookupOptions,
             simulateConnectionErrors: !!data.simulateConnectionErrors,
             mirrorTlsFingerprint: !!data.mirrorTlsFingerprint,
+            mirrorHttp2Fingerprint: !!data.mirrorHttp2Fingerprint,
             ignoreHostHttpsErrors: data.ignoreHostCertificateErrors,
             additionalTrustedCAs: data.extraCACertificates,
             clientCertificateHostMap: _.mapValues(data.clientCertificateHostMap,

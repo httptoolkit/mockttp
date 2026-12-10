@@ -127,6 +127,7 @@ nodeOnly(() => {
             path: '/path',
             endStream: options.endStream ?? true,
             pseudoHeaderOrder: [],
+            http2Profile: undefined,
             rawHeaders: options.rawHeaders ?? [
                 [':authority', `localhost:${port}`],
                 [':scheme', 'https']

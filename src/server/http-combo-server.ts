@@ -40,6 +40,7 @@ import {
     LastHopEncrypted,
     TlsMetadata,
     TlsClientHello,
+    Http2ClientProfile,
     TlsSetupCompleted,
     SocketMetadata,
     Expects100Continue,
@@ -360,7 +361,9 @@ export async function createComboServer(options: ComboServerOptions): Promise<Co
             // In Node v24.15+ this option was added to allow duplicate single-value headers
             // to be received rather than rejected during parsing. This matches HTTP/1 and
             // avoids dropping parseable mildly invalid cases.
-            strictSingleValueFields: false
+            strictSingleValueFields: false,
+            // Safari sends this, and Node only reports custom settings that are listed here:
+            remoteCustomSettings: [9]
         } as http2.ServerOptions
     }, options.requestListener);
 
@@ -427,6 +430,15 @@ export async function createComboServer(options: ComboServerOptions): Promise<Co
         ) {
             inheritSocketDetails(sessionSocket.stream, sessionSocket);
         }
+
+        // Clients send their settings and connection window before their first request. We
+        // prepend this, so it's in place before the request is handled:
+        session.prependOnceListener('stream', () => {
+            session[Http2ClientProfile] = {
+                settings: session.remoteSettings,
+                connectionWindowSize: session.state.remoteWindowSize ?? 65535
+            };
+        });
 
         session.once('remoteSettings', () => {
             (session.socket as tls.TLSSocket)[TlsSetupCompleted] = true;

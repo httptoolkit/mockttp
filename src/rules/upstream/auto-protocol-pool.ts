@@ -46,7 +46,8 @@ const getAlpnProtocols = (tlsOptions: tls.ConnectionOptions): string[] => {
 
 // Node's agent defines when two TLS configurations are interchangeable, so we reuse its
 // rules. It ignores secure contexts and lookup functions though, which can differ between
-// rules (for TLS fingerprint mirroring and custom DNS), so we key on their identities too.
+// rules (for TLS fingerprint mirroring and custom DNS), so we key on their identities too, as
+// well as on any HTTP/2 settings to mirror.
 const keyingAgent = new https.Agent();
 const objectIds = new WeakMap<object, number>();
 let nextObjectId = 1;
@@ -60,11 +61,14 @@ const getObjectId = (value: object | undefined) => {
     return id;
 };
 
-const getDestinationKey = ({ hostname, port, family, lookup, tlsOptions }: UpstreamRequestSpec) => [
+const getDestinationKey = (
+    { hostname, port, family, lookup, tlsOptions, http2Profile }: UpstreamRequestSpec
+) => [
     keyingAgent.getName({ ...tlsOptions, host: hostname, port, family }),
     getAlpnProtocols(tlsOptions).join(','),
     getObjectId(tlsOptions.secureContext),
-    getObjectId(lookup)
+    getObjectId(lookup),
+    getObjectId(http2Profile)
 ].join('|');
 
 // Requests here come from HTTP/2 clients, so their headers are valid for HTTP/2 as they are.
@@ -303,7 +307,7 @@ export class AutoProtocolPool {
         const originHost = requestSpec.tlsOptions.servername || requestSpec.hostname;
         const origin = `https://${formatHostAndPort(originHost, requestSpec.port)}`;
         try {
-            return await H2Connection.open(socket, origin, signal);
+            return await H2Connection.open(socket, origin, signal, requestSpec.http2Profile);
         } catch (error) {
             socket.destroy();
             throw error;

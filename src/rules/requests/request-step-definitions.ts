@@ -471,6 +471,15 @@ export interface PassThroughResponse {
 
 export interface PassThroughStepOptions extends PassThroughStepConnectionOptions {
     /**
+     * Mirror an HTTP/2 client's connection settings (its SETTINGS and connection window)
+     * into the upstream HTTP/2 connections opened for its requests, so they present the
+     * same HTTP/2 fingerprint as the original client. Pseudo-header order is always mirrored.
+     *
+     * Defaults to false.
+     */
+    mirrorHttp2Fingerprint?: boolean;
+
+    /**
      * A set of data to automatically transform a request. This includes properties
      * to support many transformation common use cases.
      *
@@ -682,6 +691,7 @@ export interface SerializedPassThroughData {
     lookupOptions?: PassThroughLookupOptions;
     simulateConnectionErrors?: boolean;
     mirrorTlsFingerprint?: boolean;
+    mirrorHttp2Fingerprint?: boolean;
 
     transformRequest?: Replace<RequestTransform, {
         'replaceBody'?: string, // Serialized as base64 buffer
@@ -758,6 +768,8 @@ export class PassThroughStep extends Serializable implements RequestStepDefiniti
 
     public readonly mirrorTlsFingerprint: boolean;
 
+    public readonly mirrorHttp2Fingerprint: boolean;
+
     constructor(options: PassThroughStepOptions = {}) {
         super();
 
@@ -770,6 +782,7 @@ export class PassThroughStep extends Serializable implements RequestStepDefiniti
         this.proxyConfig = options.proxyConfig;
         this.simulateConnectionErrors = !!options.simulateConnectionErrors;
         this.mirrorTlsFingerprint = !!options.mirrorTlsFingerprint;
+        this.mirrorHttp2Fingerprint = !!options.mirrorHttp2Fingerprint;
 
         this.extraCACertificates = options.additionalTrustedCAs || [];
 
@@ -923,6 +936,7 @@ export class PassThroughStep extends Serializable implements RequestStepDefiniti
             lookupOptions: this.lookupOptions,
             simulateConnectionErrors: this.simulateConnectionErrors,
             mirrorTlsFingerprint: this.mirrorTlsFingerprint,
+            mirrorHttp2Fingerprint: this.mirrorHttp2Fingerprint,
             ignoreHostCertificateErrors: this.ignoreHostHttpsErrors,
             extraCACertificates: this.extraCACertificates.map((certObject) => {
                 // We use toString to make sure that buffers always end up as

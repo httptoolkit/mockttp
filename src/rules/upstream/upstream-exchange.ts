@@ -3,6 +3,7 @@ import type * as tls from 'tls';
 import type { Readable, Writable } from 'stream';
 
 import type { Headers, RawHeaders } from '../../types';
+import type { Http2ConnectionProfile } from '../../util/socket-extensions';
 
 export interface UpstreamRequestHead {
     method: string;
@@ -30,6 +31,8 @@ export interface UpstreamRequestSpec extends UpstreamRequestHead {
     endStream: boolean;
     /** The order an HTTP/2 client sent its pseudo-headers in, which HTTP/2 upstreams see too. */
     pseudoHeaderOrder: string[];
+    /** The client connection's HTTP/2 settings, for HTTP/2 upstream connections to copy, if wanted. */
+    http2Profile: Http2ConnectionProfile | undefined;
 }
 
 export interface UpstreamRequestHooks {

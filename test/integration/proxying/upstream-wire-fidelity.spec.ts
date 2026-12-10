@@ -476,6 +476,95 @@ nodeOnly(() => {
                 }
             });
 
+            it("mirrors the client's connection settings, if enabled", async () => {
+                const seen: Record<string, {
+                    settings: http2.Settings,
+                    connectionWindowSize: number | undefined,
+                    pushRstCode?: number
+                }> = {};
+                const h2Server = makeDestroyable(http2.createSecureServer({ key: caKey, cert: caCert }));
+                h2Server.on('stream', (stream: http2.ServerHttp2Stream, headers) => {
+                    const { headerTableSize, enablePush, initialWindowSize, maxHeaderListSize } =
+                        stream.session!.remoteSettings;
+                    const result: typeof seen[string] = seen[headers[':path']!] = {
+                        settings: { headerTableSize, enablePush, initialWindowSize, maxHeaderListSize },
+                        connectionWindowSize: stream.session!.state.remoteWindowSize
+                    };
+
+                    if (!enablePush) {
+                        stream.respond({ ':status': 200 });
+                        return stream.end();
+                    }
+                    stream.pushStream({ ':path': '/pushed' }, (_err, pushed) => {
+                        pushed.on('error', () => {});
+                        pushed.respond({ ':status': 200 });
+                        pushed.write('pushed'); // Left open, so only a refusal can close it
+                        pushed.on('close', () => {
+                            result.pushRstCode = pushed.rstCode;
+                            stream.respond({ ':status': 200 });
+                            stream.end();
+                        });
+                    });
+                });
+                await new Promise<void>((resolve) => h2Server.listen(0, '127.0.0.1', resolve));
+                const targetPort = (h2Server.address() as net.AddressInfo).port;
+
+                try {
+                    server = getLocal({ http2: true });
+                    await server.start();
+                    await server.forGet('/mirrored').thenPassThrough({
+                        ignoreHostHttpsErrors: ['127.0.0.1'],
+                        mirrorHttp2Fingerprint: true
+                    });
+                    await server.forGet('/default').thenPassThrough({ ignoreHostHttpsErrors: ['127.0.0.1'] });
+
+                    // Push is left enabled, the stream window is too small to mirror, and the connection
+                    // window is larger than any Node version's default:
+                    const connectionWindowSize = 40 * 1024 * 1024;
+                    const client = http2.connect(server.url, {
+                        ca: caCert,
+                        settings: { headerTableSize: 65536, initialWindowSize: 1000, maxHeaderListSize: 262144 },
+                        ...{ connectionWindowSize }
+                    });
+                    await new Promise((resolve) => client.once('connect', resolve));
+                    client.setLocalWindowSize(connectionWindowSize);
+                    for (const path of ['/mirrored', '/default']) {
+                        const request = client.request({
+                            ':path': path,
+                            ':scheme': 'https',
+                            ':authority': `127.0.0.1:${targetPort}`
+                        });
+                        await getHttp2Response(request);
+                        await getHttp2Body(request);
+                    }
+                    client.close();
+
+                    expect(seen).to.deep.equal({
+                        '/mirrored': {
+                            settings: {
+                                headerTableSize: 65536,
+                                enablePush: true,
+                                initialWindowSize: 65535,
+                                maxHeaderListSize: 262144
+                            },
+                            connectionWindowSize,
+                            pushRstCode: http2.constants.NGHTTP2_REFUSED_STREAM
+                        },
+                        '/default': {
+                            settings: {
+                                headerTableSize: 4096,
+                                enablePush: false,
+                                initialWindowSize: 4 * 1024 * 1024,
+                                maxHeaderListSize: 2 ** 32 - 1
+                            },
+                            connectionWindowSize: 32 * 1024 * 1024
+                        }
+                    });
+                } finally {
+                    await h2Server.destroy();
+                }
+            });
+
             it("forwards request trailers, if the client declared them", async () => {
                 const target = await makeH2Target();
                 const sendWithTrailers = (request: http2.ClientHttp2Stream) => {
