@@ -937,6 +937,42 @@ nodeOnly(() => {
                         expect(response.rstCode).to.equal(http2.constants.NGHTTP2_NO_ERROR);
                     });
 
+                    it("sends an empty raw body as headers alone too", async () => {
+                        const response = await callbackResponse({
+                            statusCode: 200,
+                            headers: grpcError,
+                            rawBody: Buffer.alloc(0)
+                        });
+
+                        expect(response.headersEnded).to.equal(true);
+                        expect(response.headers['grpc-status']).to.equal('5');
+                        expect(response.body).to.equal('');
+                        expect(response.rstCode).to.equal(http2.constants.NGHTTP2_NO_ERROR);
+                    });
+
+                    it("still sends trailers after an empty raw body", async () => {
+                        const response = await callbackResponse({
+                            statusCode: 200,
+                            headers: { 'content-type': 'application/grpc' },
+                            rawBody: Buffer.alloc(0),
+                            trailers: { 'grpc-status': '0' }
+                        });
+
+                        expect(response.headersEnded).to.equal(false);
+                        expect(response.trailers?.['grpc-status']).to.equal('0');
+                    });
+
+                    it("still sends a non-empty raw body after the headers", async () => {
+                        const response = await callbackResponse({
+                            statusCode: 200,
+                            headers: { 'content-type': 'text/plain' },
+                            rawBody: Buffer.from('hello')
+                        });
+
+                        expect(response.headersEnded).to.equal(false);
+                        expect(response.body).to.equal('hello');
+                    });
+
                     it("still sends trailers after the headers", async () => {
                         const response = await callbackResponse({
                             statusCode: 200,
@@ -962,6 +998,22 @@ nodeOnly(() => {
                             await cleanup(client);
                         }
                     });
+
+                    it("still sends trailers after the headers when there's no body", async () => {
+                        await server.forPost('/svc.Service/Method').thenReply(200, '', {
+                            'content-type': 'application/grpc',
+                            'transfer-encoding': 'chunked' // Required for trailers, dropped for HTTP/2
+                        }, { 'grpc-status': '0' });
+                        const client = http2.connect(server.url);
+                        try {
+                            const response = await sendRequest(client, '/svc.Service/Method');
+                            expect(response.headersEnded).to.equal(false);
+                            expect(response.body).to.equal('');
+                            expect(response.trailers?.['grpc-status']).to.equal('0');
+                        } finally {
+                            await cleanup(client);
+                        }
+                    });
                 });
 
                 describe("passed through from an HTTP/2 target", () => {
@@ -978,6 +1030,13 @@ nodeOnly(() => {
                         const path = headers[':path'];
                         if (path === '/headers-only') {
                             stream.respond({ ':status': 200, ...grpcError }, { endStream: true });
+                        } else if (path === '/empty-with-trailers') {
+                            stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+                            stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+                            stream.end();
+                        } else if (path === '/body') {
+                            stream.respond({ ':status': 200, 'content-type': 'text/plain' });
+                            stream.end('hello');
                         } else if (path === '/end-when-asked') {
                             stream.respond({ ':status': 200, 'content-type': 'text/plain' });
                             endTargetResponse = () => stream.end();
@@ -998,8 +1057,12 @@ nodeOnly(() => {
 
                     afterEach(() => targetServer.destroy());
 
-                    async function proxiedResponse(path: string, onResponse?: () => void) {
-                        await server.forAnyRequest().thenPassThrough({ ignoreHostHttpsErrors: ['localhost'] });
+                    async function proxiedResponse(
+                        path: string,
+                        onResponse?: () => void,
+                        options: Omit<requestSteps.PassThroughStepOptions, 'ignoreHostHttpsErrors'> = {}
+                    ) {
+                        await server.forAnyRequest().thenPassThrough({ ...options, ignoreHostHttpsErrors: ['localhost'] });
 
                         const client = http2.connect(server.url);
                         const tunnel = client.request({
@@ -1031,11 +1094,104 @@ nodeOnly(() => {
                         expect(response.rstCode).to.equal(http2.constants.NGHTTP2_NO_ERROR);
                     });
 
+                    it("still ends with the headers when beforeResponse leaves the response as it was", async () => {
+                        // beforeResponse reads the whole (empty) body, so it's sent from a buffer:
+                        const response = await proxiedResponse('/headers-only', undefined, {
+                            beforeResponse: () => ({})
+                        });
+
+                        expect(response.headersEnded).to.equal(true);
+                        expect(response.headers['grpc-status']).to.equal('5');
+                        expect(response.body).to.equal('');
+                        expect(response.rstCode).to.equal(http2.constants.NGHTTP2_NO_ERROR);
+                    });
+
+                    it("still sends trailers after an empty body read by beforeResponse", async () => {
+                        const response = await proxiedResponse('/empty-with-trailers', undefined, {
+                            beforeResponse: () => ({})
+                        });
+
+                        expect(response.headersEnded).to.equal(false);
+                        expect(response.body).to.equal('');
+                        expect(response.trailers?.['grpc-status']).to.equal('0');
+                    });
+
+                    it("still sends a body read by beforeResponse after the headers", async () => {
+                        const response = await proxiedResponse('/body', undefined, {
+                            beforeResponse: () => ({})
+                        });
+
+                        expect(response.headersEnded).to.equal(false);
+                        expect(response.body).to.equal('hello');
+                    });
+
                     it("doesn't hold back headers until a slow response ends", async () => {
                         // The target only ends once the client has the headers, so holding them back hangs:
                         const response = await proxiedResponse('/end-when-asked', () => endTargetResponse());
                         expect(response.headersEnded).to.equal(false);
                         expect(response.body).to.equal('');
+                    });
+                });
+
+                describe("passed through from an HTTP/1.1 target", () => {
+
+                    const targetServer = makeDestroyable(http.createServer((req, res) => {
+                        if (req.url === '/empty') {
+                            res.writeHead(200, { ...grpcError, 'content-length': '0' });
+                            res.end();
+                        } else if (req.url === '/chunked-empty') {
+                            // An empty chunked body: its end is only known when the last chunk arrives
+                            res.writeHead(200, { 'content-type': 'text/plain', 'transfer-encoding': 'chunked' });
+                            res.end();
+                        } else {
+                            res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '5' });
+                            res.end('hello');
+                        }
+                    }));
+
+                    let targetPort: number;
+
+                    beforeEach(async () => {
+                        targetPort = await getPort();
+                        await new Promise<void>((resolve, reject) => {
+                            targetServer.once('error', reject);
+                            targetServer.listen(targetPort, resolve);
+                        });
+                    });
+
+                    afterEach(() => targetServer.destroy());
+
+                    async function forwardedResponse(path: string) {
+                        await server.forAnyRequest().thenForwardTo(`http://localhost:${targetPort}`);
+                        const client = http2.connect(server.url);
+                        try {
+                            return await sendRequest(client, path);
+                        } finally {
+                            await cleanup(client);
+                        }
+                    }
+
+                    it("sends a response with an empty body as a single HEADERS frame with END_STREAM", async () => {
+                        const response = await forwardedResponse('/empty');
+
+                        expect(response.headersEnded).to.equal(true);
+                        expect(response.headers[':status']).to.equal(200);
+                        expect(response.headers['grpc-status']).to.equal('5');
+                        expect(response.body).to.equal('');
+                        expect(response.rstCode).to.equal(http2.constants.NGHTTP2_NO_ERROR);
+                    });
+
+                    it("still ends an empty chunked body after the headers, once it has ended", async () => {
+                        const response = await forwardedResponse('/chunked-empty');
+                        expect(response.headersEnded).to.equal(false);
+                        expect(response.body).to.equal('');
+                        expect(response.rstCode).to.equal(http2.constants.NGHTTP2_NO_ERROR);
+                    });
+
+                    it("still sends a body after the headers", async () => {
+                        const response = await forwardedResponse('/body');
+                        expect(response.headersEnded).to.equal(false);
+                        expect(response.body).to.equal('hello');
                     });
                 });
             });

@@ -71,7 +71,12 @@ export function startH1Exchange(
                 httpVersion: res.httpVersion,
                 headers: res.headers,
                 rawHeaders: res.rawHeaders,
-                endedWithHead: false,
+                // A body declared empty ends with the head. Node refuses a response with both
+                // Content-Length and Transfer-Encoding unless run with --insecure-http-parser, so the
+                // second check is only for that case. Responses that can't have a body (204, 304,
+                // HEAD) are handled where the response is forwarded.
+                endedWithHead: res.headers['content-length'] === '0' &&
+                    res.headers['transfer-encoding'] === undefined,
                 body: res,
                 getRawTrailers: () => res.rawTrailers
             });
