@@ -550,7 +550,9 @@ export class CookieMatcher extends Serializable implements RequestMatcher {
             return { [key.trim()]: valueParts.join('=').trim() };
         });
 
-        return cookies.some(element => _.isEqual(element, this.cookie));
+        return Object.entries(this.cookie).every(([key, value]) =>
+            cookies.some(element => element[key] === value)
+        );
     }
 
     explain() {

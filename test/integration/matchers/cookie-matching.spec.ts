@@ -54,6 +54,10 @@ describe("Cookie matching", function () {
                 .always()
                 .thenReply(200, "matched unpadded cookie", headers),
             server.forGet("/")
+                .withCookie({"first": "1", "second": "2"})
+                .always()
+                .thenReply(200, "matched both cookies", headers),
+            server.forGet("/")
                 .always()
                 .thenReply(200, "did not match cookie", headers)
         ]);
@@ -79,6 +83,20 @@ describe("Cookie matching", function () {
 
     it("should not match cookies whose value continues after an equals sign", async () => {
         const body = await requestWithCookies(server.url, 'unpadded=YWJjZA==');
+        expect(body).to.equal("did not match cookie");
+    });
+
+    it("should match requests including all of multiple given cookies", async () => {
+        const body = await requestWithCookies(server.url,
+            'second=2',
+            'megacookie=delicious',
+            'first=1'
+        );
+        expect(body).to.equal("matched both cookies");
+    });
+
+    it("should not match requests including only some of multiple given cookies", async () => {
+        const body = await requestWithCookies(server.url, 'first=1', 'second=3');
         expect(body).to.equal("did not match cookie");
     });
 
