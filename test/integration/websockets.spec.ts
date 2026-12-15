@@ -22,6 +22,7 @@ import {
 } from '../test-utils';
 import { getCA } from '../../src/util/certificates';
 import { pairFlatRawHeaders } from '../../src/util/header-utils';
+import { startTestProxy } from '../fixtures/test-connect-proxy';
 
 async function waitForMessageThenClose(ws: WebSocket): Promise<Buffer> {
     const result = await new Promise<Buffer>((resolve, reject) => {
@@ -678,6 +679,30 @@ nodeOnly(() => {
                     expect(response.toString()).to.equal('test echo');
                     // And they go via the intermediate proxy
                     expect((await proxyEndpoint.getSeenRequests()).length).to.equal(1);
+                });
+
+                it("should not pass on a refused CONNECT as if the server had sent it", async () => {
+                    const refusingProxy = await startTestProxy({ behaviour: 'reject-502' });
+
+                    try {
+                        await mockServer.forAnyWebSocket().thenPassThrough({
+                            proxyConfig: { proxyUrl: refusingProxy.url }
+                        });
+
+                        const ws = new WebSocket(`ws://localhost:${wsPort}`, {
+                            agent: new HttpProxyAgent(`http://localhost:${mockServer.port}`)
+                        });
+
+                        const error = await new Promise<Error>((resolve, reject) => {
+                            ws.on('open', () => reject(new Error('Unexpected WebSocket connection')));
+                            ws.on('error', resolve);
+                        });
+
+                        expect(error.message).to.not.include('Unexpected server response');
+                        expect(refusingProxy.connectRequests.length).to.equal(1);
+                    } finally {
+                        await refusingProxy.stop();
+                    }
                 });
 
                 it("can skip the upstream proxy when noProxy is used", async () => {

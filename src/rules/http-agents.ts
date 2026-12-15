@@ -3,9 +3,9 @@ import * as http from 'http';
 import * as https from 'https';
 import type * as http2 from 'http2';
 
-import { HttpsProxyAgent } from 'https-proxy-agent';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 
+import { ConnectProxyAgent } from './connect-proxy-agent';
 import { PacProxyAgent, PacProxyAgentOptions } from './pac-proxy-agent';
 import { getProxySetting, matchesNoProxy, ProxySettingSource } from './proxy-config';
 import { getTrustedCAs } from './passthrough-handling';
@@ -85,13 +85,13 @@ function getOrCreateConnectionAgent<T extends { destroy(): void }>(
     return agent;
 }
 
-const buildHttpsProxyAgent = (href: string, opts?: any) => new HttpsProxyAgent(href, opts);
+const buildConnectProxyAgent = (href: string, opts?: http.AgentOptions) => new ConnectProxyAgent(href, opts);
 const buildSocksProxyAgent = (href: string, opts?: any) => new SocksProxyAgent(href, opts);
 const buildPacProxyAgent = (href: string, opts?: PacProxyAgentOptions) => new PacProxyAgent(href, opts);
 
 const ProxyAgentFactoryMap = {
-    'http:': buildHttpsProxyAgent, // HTTPS here really means 'CONNECT-tunnelled' - it can do either
-    'https:': buildHttpsProxyAgent,
+    'http:': buildConnectProxyAgent,
+    'https:': buildConnectProxyAgent,
 
     'pac+http:': buildPacProxyAgent,
     'pac+https:': buildPacProxyAgent,

@@ -12,9 +12,9 @@ import { setTimeout as delay } from 'timers/promises';
 
 import type { JSValueHandle } from 'quickjs-wasi';
 import { Agent, AgentConnectOpts } from 'agent-base';
-import { HttpsProxyAgent } from 'https-proxy-agent';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 
+import { ConnectProxyAgent } from './connect-proxy-agent';
 import { PAC_UTILS_SCRIPT } from './pac-utils';
 
 // PAC files are untrusted code, so everything about them is tightly limited:
@@ -387,7 +387,7 @@ export class PacProxyAgent extends Agent {
         const proxyAgent: { connect(req: http.ClientRequest, opts: AgentConnectOpts): Promise<Duplex> } =
             scheme.startsWith('socks')
                 ? new SocksProxyAgent(proxyUrl, proxyOptions)
-                : new HttpsProxyAgent(proxyUrl, proxyOptions);
+                : new ConnectProxyAgent(proxyUrl, proxyOptions);
 
         return proxyAgent.connect(req, opts);
     }

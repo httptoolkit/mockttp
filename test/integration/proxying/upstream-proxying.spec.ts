@@ -959,6 +959,23 @@ nodeOnly(() => {
                 expect(await request.get('https://example.com/')).to.equal('Proxied');
             });
 
+            it("should fall back to the next PAC proxy if one refuses to connect", async () => {
+                const refusingProxy = await startTestProxy({ behaviour: 'reject-502' });
+
+                try {
+                    await intermediateProxy.forAnyRequest().thenReply(200, 'Proxied');
+
+                    const response = await requestWithPac(`function FindProxyForURL(url, host) {
+                        return "PROXY localhost:${refusingProxy.port}; PROXY ${url.parse(intermediateProxy.url).host}";
+                    }`);
+
+                    expect(response.body).to.equal('Proxied');
+                    expect(refusingProxy.connectRequests.length).to.equal(1);
+                } finally {
+                    await refusingProxy.stop();
+                }
+            });
+
             it("should connect directly to HTTPS targets with strict TLS checks using a PAC file", async () => {
                 const httpsTarget = getLocal({ https });
                 await httpsTarget.start();
