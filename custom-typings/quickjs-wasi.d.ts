@@ -1,0 +1,28 @@
+// ESM-only with types that our module resolution can't load, so we declare the parts we use here:
+declare module 'quickjs-wasi' {
+    export class JSValueHandle {
+        readonly isString: boolean;
+        readonly typeof: string;
+        toString(): string;
+        getProp(name: string): JSValueHandle;
+        setProp(name: string, value: JSValueHandle): void;
+        dispose(): void;
+    }
+
+    export class QuickJS {
+        static create(options: {
+            wasm: WebAssembly.Module | BufferSource,
+            memoryLimit?: number,
+            interruptHandler?: () => boolean
+        }): Promise<QuickJS>;
+
+        readonly global: JSValueHandle;
+        readonly null: JSValueHandle;
+        readonly undefined: JSValueHandle;
+
+        evalCode(code: string, filename?: string): JSValueHandle;
+        callFunction(fn: JSValueHandle, thisVal: JSValueHandle, ...args: JSValueHandle[]): JSValueHandle;
+        newString(value: string): JSValueHandle;
+        newFunction(name: string, fn: (...args: JSValueHandle[]) => JSValueHandle): JSValueHandle;
+    }
+}

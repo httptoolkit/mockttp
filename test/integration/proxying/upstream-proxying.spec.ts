@@ -1,5 +1,6 @@
 import _ from 'lodash';
 import * as fs from 'fs/promises';
+import * as os from 'os';
 import request from 'request-promise-native';
 import * as url from 'url';
 
@@ -806,6 +807,36 @@ nodeOnly(() => {
                 await intermediateProxy.stop();
             });
 
+            const requestWithPac = async (
+                pacFile: string,
+                targetUrl = 'http://example.com/',
+                pacPath = '/proxy.pac'
+            ) => {
+                await remoteServer.forGet(pacPath).thenReply(200, pacFile);
+                await server.forAnyRequest().thenPassThrough({
+                    proxyConfig: {
+                        proxyUrl: `pac+${remoteServer.url}${pacPath}`
+                    }
+                });
+
+                return request.get({
+                    url: targetUrl,
+                    simple: false,
+                    resolveWithFullResponse: true
+                });
+            };
+
+            // Goes direct to the remote server if the condition holds, or fails if not:
+            const expectPacCondition = async (condition: string, topLevel = '') => {
+                await remoteServer.forGet('/remote-response').thenReply(200, 'Remote response');
+                const response = await requestWithPac(`${topLevel}
+                    function FindProxyForURL(url, host) {
+                        return (${condition}) === true ? "DIRECT" : "PROXY invalid-proxy.invalid:8080";
+                    }
+                `, remoteServer.urlFor('/remote-response'));
+                expect(response.body).to.equal('Remote response', `Expected ${condition} to be true`);
+            };
+
             it("should forward traffic to intermediateProxy using PAC file", async () => {
                 const pacFile = `function FindProxyForURL(url, host) { return "PROXY ${url.parse(intermediateProxy.url).host}"; }`;
                 await remoteServer.forGet('/proxy-all').thenReply(200, pacFile);
@@ -926,6 +957,329 @@ nodeOnly(() => {
 
                 // make a request that hits the proxy based on PAC file
                 expect(await request.get('https://example.com/')).to.equal('Proxied');
+            });
+
+            it("should connect directly to HTTPS targets with strict TLS checks using a PAC file", async () => {
+                const httpsTarget = getLocal({ https });
+                await httpsTarget.start();
+
+                try {
+                    await httpsTarget.forGet('/test-url').thenReply(200, "HTTPS target says hi!");
+                    await remoteServer.forGet('/proxy-direct').thenReply(200,
+                        `function FindProxyForURL(url, host) { return "DIRECT"; }`
+                    );
+
+                    await server.forAnyRequest().thenPassThrough({
+                        proxyConfig: {
+                            proxyUrl: `pac+${remoteServer.url}/proxy-direct`
+                        }
+                    });
+
+                    expect(await request.get(httpsTarget.urlFor('/test-url')))
+                        .to.equal("HTTPS target says hi!");
+                } finally {
+                    await httpsTarget.stop();
+                }
+            });
+
+            it("should use the configured trusted CAs to fetch the PAC file", async () => {
+                const pacServer = getLocal({
+                    https: {
+                        keyPath: './test/fixtures/untrusted-ca.key',
+                        certPath: './test/fixtures/untrusted-ca.pem'
+                    }
+                });
+                await pacServer.start();
+
+                try {
+                    const pacFile = `function FindProxyForURL(url, host) { return "PROXY ${url.parse(intermediateProxy.url).host}"; }`;
+                    await pacServer.forGet('/proxy-all').thenReply(200, pacFile);
+                    await intermediateProxy.forAnyRequest().thenReply(200, 'Proxied');
+
+                    await server.forAnyRequest().thenPassThrough({
+                        ignoreHostHttpsErrors: true,
+                        proxyConfig: {
+                            proxyUrl: `pac+${pacServer.url}/proxy-all`
+                        }
+                    });
+
+                    const untrustedResult = await request.get('https://example.com/').catch(e => e);
+                    expect(untrustedResult).to.be.instanceOf(Error);
+                    expect(untrustedResult.message).to.include('502');
+
+                    await server.reset();
+                    await server.forAnyRequest().thenPassThrough({
+                        ignoreHostHttpsErrors: true,
+                        proxyConfig: {
+                            proxyUrl: `pac+${pacServer.url}/proxy-all`,
+                            additionalTrustedCAs: [{ certPath: './test/fixtures/untrusted-ca.pem' }]
+                        }
+                    });
+
+                    expect(await request.get('https://example.com/')).to.equal('Proxied');
+                } finally {
+                    await pacServer.stop();
+                }
+            });
+
+            it("should forward traffic to a SOCKS proxy using a PAC file", async () => {
+                const socksProxy = getLocal({ socks: true });
+                await socksProxy.start();
+
+                try {
+                    const socksEndpoint = await socksProxy.forAnyRequest().thenPassThrough();
+                    await remoteServer.forGet('/test-url').thenReply(200, "Remote server says hi!");
+
+                    const pacFile = `function FindProxyForURL(url, host) { return "SOCKS5 localhost:${socksProxy.port}"; }`;
+                    await remoteServer.forGet('/proxy-socks').thenReply(200, pacFile);
+
+                    await server.forAnyRequest().thenPassThrough({
+                        proxyConfig: {
+                            proxyUrl: `pac+${remoteServer.url}/proxy-socks`
+                        }
+                    });
+
+                    expect(await request.get(remoteServer.urlFor('/test-url')))
+                        .to.equal("Remote server says hi!");
+                    expect((await socksEndpoint.getSeenRequests()).length).to.equal(1);
+                } finally {
+                    await socksProxy.stop();
+                }
+            });
+
+            it("should fail the request if no PAC proxy can be reached", async () => {
+                const pacFile = `function FindProxyForURL(url, host) { return "PROXY invalid-proxy.invalid:8080; SOCKS invalid-proxy.invalid:1080"; }`;
+                await remoteServer.forGet('/proxy-invalid').thenReply(200, pacFile);
+
+                await server.forAnyRequest().thenPassThrough({
+                    proxyConfig: {
+                        proxyUrl: `pac+${remoteServer.url}/proxy-invalid`
+                    }
+                });
+
+                const response = await request.get({
+                    url: 'https://example.com/',
+                    simple: false,
+                    resolveWithFullResponse: true
+                });
+
+                expect(response.statusCode).to.equal(502);
+            });
+
+            it("should resolve only the target hostname for PAC DNS functions", async () => {
+                // dnsResolve(host) is null on the first run (before lookup) so this also checks reruns
+                await expectPacCondition(`
+                    dnsResolve(host).startsWith("127.") &&
+                    isResolvable(host) &&
+                    isInNet(host, "127.0.0.0", "255.0.0.0") &&
+                    dnsResolve("example.com") === null &&
+                    !isResolvable("example.com")
+                `);
+            });
+
+            it("should only show the target origin to the PAC script", async () => {
+                await remoteServer.forGet('/remote-response').thenReply(200, 'Remote response');
+                const response = await requestWithPac(`function FindProxyForURL(url, host) {
+                    return url === "http://localhost:${remoteServer.port}/" && host === "localhost"
+                        ? "DIRECT"
+                        : "PROXY invalid-proxy.invalid:8080";
+                }`, remoteServer.urlFor('/remote-response?secret-token=1'));
+
+                expect(response.body).to.equal('Remote response');
+            });
+
+            it("should support the standard PAC helper functions", async () => {
+                const localIps = Object.values(os.networkInterfaces())
+                    .flat()
+                    .filter((iface) => iface?.family === 'IPv4')
+                    .map((iface) => iface!.address);
+
+                await expectPacCondition([
+                    'isPlainHostName("www")',
+                    '!isPlainHostName("www.example.com")',
+                    'dnsDomainIs("www.example.com", ".example.com")',
+                    '!dnsDomainIs("www", ".example.com")',
+                    'localHostOrDomainIs("www", "www.example.com")',
+                    '!localHostOrDomainIs("www.other.com", "www.example.com")',
+                    'dnsDomainLevels("www.example.com") === 2',
+                    'shExpMatch("http://a.example.com/x", "*.example.com/*")',
+                    '!shExpMatch("a.exampleXcom", "*.example.com")',
+                    'shExpMatch("(a|a)+b", "(a|a)+b")', // Regex syntax is literal
+                    'isInNet("10.1.2.3", "10.0.0.0", "255.0.0.0")',
+                    '!isInNet("11.1.2.3", "10.0.0.0", "255.0.0.0")',
+                    `${JSON.stringify(localIps)}.includes(myIpAddress())`
+                ].join(' && '));
+            });
+
+            it("should support the PAC date & time functions", async () => {
+                await expectPacCondition([
+                    'weekdayRange("TUE", "GMT")',
+                    'weekdayRange("SAT", "TUE", "GMT")',
+                    '!weekdayRange("WED", "MON", "GMT")',
+                    'dateRange(15, "GMT")',
+                    '!dateRange(16, "GMT")',
+                    'dateRange("NOV", "JAN", "GMT")',
+                    'dateRange(1, "JAN", 2026, 15, "DEC", 2026, "GMT")',
+                    '!dateRange(1, "JAN", 2026, 14, "DEC", 2026, "GMT")',
+                    'timeRange(10, "GMT")',
+                    '!timeRange(11, "GMT")',
+                    'timeRange(22, 11, "GMT")',
+                    'timeRange(10, 30, 15, 10, 30, 16, "GMT")',
+                    '!timeRange(10, 30, 16, 10, 30, 20, "GMT")',
+                    'timeRange(new Date().getHours())' // Local time
+                ].join(' && '), `
+                    // Tuesday 15th December 2026, 10:30:15 GMT:
+                    var RealDate = Date;
+                    Date = class extends RealDate {
+                        constructor(...args) {
+                            if (args.length) super(...args);
+                            else super(RealDate.UTC(2026, 11, 15, 10, 30, 15));
+                        }
+                    };
+                `);
+            });
+
+            describe("served via redirects", () => {
+                const pacServer = getLocal({ https });
+                beforeEach(() => pacServer.start());
+                afterEach(() => pacServer.stop());
+
+                const directPac = `function FindProxyForURL(url, host) { return "DIRECT"; }`;
+
+                const addRedirects = async (count: number, finalUrl: string) => {
+                    for (let i = 0; i < count; i++) {
+                        await remoteServer.forGet(`/redirect-${i}`).thenReply(302, '', {
+                            location: i === count - 1 ? finalUrl : `/redirect-${i + 1}`
+                        });
+                    }
+                };
+
+                const requestViaPacUrl = async (pacUrl: string) => {
+                    await remoteServer.forGet('/remote-response').thenReply(200, 'Remote response');
+                    await server.forAnyRequest().thenPassThrough({
+                        proxyConfig: { proxyUrl: `pac+${pacUrl}` }
+                    });
+                    return request.get({
+                        url: remoteServer.urlFor('/remote-response'),
+                        simple: false,
+                        resolveWithFullResponse: true
+                    });
+                };
+
+                it("should follow up to 5 redirects, including upgrades to HTTPS", async () => {
+                    await pacServer.forGet('/proxy.pac').thenReply(200, directPac);
+                    await addRedirects(5, pacServer.urlFor('/proxy.pac'));
+
+                    const response = await requestViaPacUrl(remoteServer.urlFor('/redirect-0'));
+                    expect(response.body).to.equal('Remote response');
+                });
+
+                it("should not follow more than 5 redirects", async () => {
+                    await remoteServer.forGet('/proxy.pac').thenReply(200, directPac);
+                    await addRedirects(6, '/proxy.pac');
+
+                    const response = await requestViaPacUrl(remoteServer.urlFor('/redirect-0'));
+                    expect(response.statusCode).to.equal(502);
+                });
+
+                it("should not follow redirects from HTTPS to HTTP", async () => {
+                    await remoteServer.forGet('/proxy.pac').thenReply(200, directPac);
+                    await pacServer.forGet('/redirect').thenReply(302, '', {
+                        location: remoteServer.urlFor('/proxy.pac')
+                    });
+
+                    const response = await requestViaPacUrl(pacServer.urlFor('/redirect'));
+                    expect(response.statusCode).to.equal(502);
+                });
+            });
+
+            describe("that is malicious", () => {
+
+                let unhandledRejections: unknown[];
+                const onUnhandledRejection = (reason: unknown) => unhandledRejections.push(reason);
+
+                beforeEach(() => {
+                    unhandledRejections = [];
+                    process.on('unhandledRejection', onUnhandledRejection);
+                });
+
+                afterEach(() => {
+                    process.removeListener('unhandledRejection', onUnhandledRejection);
+                    expect(unhandledRejections).to.deep.equal([]);
+                });
+
+                [
+                    ['loops forever', 'while (true) {}'],
+                    ['loops forever after DNS', 'dnsResolve(host); while (true) {}'],
+                    ['loops forever at the top level', '', 'while (true) {}'],
+                    ['allocates unlimited memory', 'var a = []; while (true) a.push("x".repeat(1e6));'],
+                    ['uses a catastrophic regex', `return /^(a|a)+b$/.test("${'a'.repeat(40)}!") ? "DIRECT" : "DIRECT";`],
+                    ['is huge', 'while (true) {}', `if (false) { ${'f(a, b);'.repeat(250_000)} }`]
+                ].forEach(([description, body, topLevel = '']) => {
+                    it(`should quickly fail requests if the PAC file ${description}`, async function () {
+                        this.timeout(5000);
+                        const start = Date.now();
+
+                        const response = await requestWithPac(
+                            `${topLevel}; function FindProxyForURL(url, host) { ${body} }`
+                        );
+
+                        expect(response.statusCode).to.equal(502);
+                        expect(Date.now() - start).to.be.lessThan(2000);
+                    });
+                });
+
+                ['undefined', '" ; "'].forEach((result) => {
+                    it(`should fail closed if the PAC file returns ${result}`, async () => {
+                        await remoteServer.forGet('/remote-response').thenReply(200, 'Remote response');
+
+                        const response = await requestWithPac(
+                            `function FindProxyForURL(url, host) { return ${result}; }`,
+                            remoteServer.urlFor('/remote-response')
+                        );
+
+                        expect(response.statusCode).to.equal(502);
+                    });
+                });
+
+                it("should not use or leak credentials in PAC proxy entries", async () => {
+                    const proxyEndpoint = await intermediateProxy.forAnyRequest().thenReply(200, 'Proxied');
+
+                    const response = await requestWithPac(`function FindProxyForURL(url, host) {
+                        return "PROXY secret-user:secret-password@${url.parse(intermediateProxy.url).host}";
+                    }`);
+
+                    expect(response.statusCode).to.equal(502);
+                    expect(response.body).to.not.include('secret');
+                    expect((await proxyEndpoint.getSeenRequests()).length).to.equal(0);
+                });
+
+                it("should not leak the PAC URL or PAC script errors", async () => {
+                    await remoteServer.forGet('/secret-pac').thenReply(200,
+                        `function FindProxyForURL(url, host) { throw new Error("secret-error"); }`
+                    );
+                    await server.forAnyRequest().thenPassThrough({
+                        proxyConfig: {
+                            proxyUrl: `pac+http://secret-user:secret-password@localhost:${remoteServer.port}/secret-pac?secret-token`
+                        }
+                    });
+
+                    const response = await request.get({
+                        url: 'http://example.com/',
+                        simple: false,
+                        resolveWithFullResponse: true
+                    });
+
+                    expect(response.statusCode).to.equal(502);
+                    expect(response.body).to.not.include('secret');
+                });
+
+                it("should refuse oversized PAC files", async () => {
+                    const response = await requestWithPac(
+                        `function FindProxyForURL(url, host) { return "DIRECT"; } //${'x'.repeat(3 * 1024 * 1024)}`
+                    );
+                    expect(response.statusCode).to.equal(502);
+                });
             });
         });
 
