@@ -63,16 +63,21 @@ let probeServerReady = Promise.resolve();
 function probePort(interfaceIp: string, port: number): Promise<boolean> {
     const result = probeServerReady.then(() =>
         new Promise<boolean>((resolve) => {
+            const onListening = () => {
+                probeServer.removeListener('error', onError);
+                probeServer.close(() => resolve(false));
+            };
+            const onError = () => {
+                probeServer.removeListener('listening', onListening);
+                resolve(true);
+            };
+            probeServer.once('listening', onListening);
+            probeServer.once('error', onError);
+
             probeServer.listen({
                 host: interfaceIp,
                 port,
                 ipv6Only: interfaceIp === '::1'
-            });
-            probeServer.once('listening', () => {
-                probeServer.close(() => resolve(false));
-            });
-            probeServer.once('error', () => {
-                resolve(true);
             });
         })
     );
