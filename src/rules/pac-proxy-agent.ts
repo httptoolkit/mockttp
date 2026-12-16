@@ -2,32 +2,23 @@ import * as net from 'net';
 import * as tls from 'tls';
 import * as http from 'http';
 import * as https from 'https';
-import * as os from 'os';
-import * as dns from 'dns';
-import * as dgram from 'dgram';
+import * as crypto from 'crypto';
 import { once } from 'events';
 import type { Duplex } from 'stream';
-import { readFile } from 'fs/promises';
-import { setTimeout as delay } from 'timers/promises';
 
-import type { JSValueHandle } from 'quickjs-wasi';
 import { Agent, AgentConnectOpts } from 'agent-base';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 
 import { ConnectProxyAgent } from './connect-proxy-agent';
-import { PAC_UTILS_SCRIPT } from './pac-utils';
+import { runPacScript, PacScript } from './pac-runner';
 
 // PAC files are untrusted code, so everything about them is tightly limited:
 const PAC_FETCH_TIMEOUT_MS = 10_000;
 const PAC_MAX_REDIRECTS = 5;
-const PAC_MAX_SIZE_BYTES = 2 * 1024 * 1024;
-const PAC_EXECUTION_TIMEOUT_MS = 100;
-const PAC_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
-const PAC_DNS_TIMEOUT_MS = 5_000;
+const PAC_MAX_SIZE_BYTES = 1024 * 1024;
 const PAC_MAX_PROXIES = 10;
 
-const DIRECT_CONNECT_TIMEOUT_MS = 10_000;
-const LOCAL_IP_CACHE_MS = 10_000;
+const CONNECT_TIMEOUT_MS = 10_000;
 
 const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 
@@ -94,144 +85,6 @@ async function fetchPacFileUnsafe(url: URL, ca: string[] | undefined): Promise<s
     }
 }
 
-const getInterfaceIpv4 = () =>
-    Object.values(os.networkInterfaces())
-        .flat()
-        .find((iface) => iface?.family === 'IPv4' && !iface.internal)
-        ?.address ?? '127.0.0.1';
-
-// Connecting a UDP socket sends no packets, but gives us the local address the OS would use to
-// reach the internet, which is the best answer when there are multiple interfaces.
-async function lookupLocalIpv4(): Promise<string> {
-    const socket = dgram.createSocket('udp4');
-    try {
-        await new Promise<void>((resolve, reject) => {
-            socket.once('error', reject);
-            socket.connect(53, '8.8.8.8', resolve);
-        });
-        const { address } = socket.address();
-        if (net.isIPv4(address) && address !== '0.0.0.0') return address;
-    } catch {
-        // No route - fall back to the interface list
-    } finally {
-        socket.close();
-    }
-    return getInterfaceIpv4();
-}
-
-let localIpCache: { lookup: Promise<string>, result?: string, expires: number } | undefined;
-
-function getLocalIpv4(): Promise<string> {
-    if (!localIpCache || localIpCache.expires < Date.now()) {
-        const entry: typeof localIpCache = {
-            lookup: lookupLocalIpv4(),
-            expires: Date.now() + LOCAL_IP_CACHE_MS
-        };
-        entry.lookup.then((ip) => { entry.result = ip; });
-        localIpCache = entry;
-    }
-    return localIpCache.lookup;
-}
-
-const getCachedLocalIpv4 = () =>
-    localIpCache && localIpCache.expires >= Date.now()
-        ? localIpCache.result
-        : undefined;
-
-async function lookupIpv4(hostname: string): Promise<string | null> {
-    const timeout = delay(PAC_DNS_TIMEOUT_MS, null, { ref: false });
-    const lookup = dns.promises.lookup(hostname, { family: 4 })
-        .then(({ address }) => address, () => null);
-    return Promise.race([lookup, timeout]);
-}
-
-// The compiled engine is immutable, so it's safely shared. Each VM has its own memory & state.
-let quickJsModule: Promise<WebAssembly.Module> | undefined;
-function getQuickJsModule() {
-    if (!quickJsModule) {
-        quickJsModule = readFile(require.resolve('quickjs-wasi/quickjs.wasm'))
-            .then((wasm) => WebAssembly.compile(wasm));
-        quickJsModule.catch(() => { quickJsModule = undefined; });
-    }
-    return quickJsModule;
-}
-
-interface PacHostValues {
-    dnsResolve(hostname: string): string | null;
-    myIpAddress(): string;
-}
-
-type PacScript = (url: string, host: string, hostValues: PacHostValues) => unknown;
-
-/**
- * Load a PAC script into a new sandbox. The returned function runs FindProxyForURL
- * synchronously, using the given values for the host-provided PAC functions.
- */
-async function loadPacScript(script: string): Promise<PacScript> {
-    const [{ QuickJS }, wasm] = await Promise.all([
-        import('quickjs-wasi'), // ESM-only, and a whole JS engine, so loaded only when used
-        getQuickJsModule()
-    ]);
-
-    let deadline = 0;
-    const vm = await QuickJS.create({
-        wasm,
-        memoryLimit: PAC_MEMORY_LIMIT_BYTES,
-        interruptHandler: () => Date.now() > deadline
-    });
-
-    let hostValues: PacHostValues | undefined;
-    const returnedHandles: JSValueHandle[] = [];
-    const toHandle = (value: string | null) => {
-        if (value === null) return vm.null;
-        const handle = vm.newString(value);
-        returnedHandles.push(handle);
-        return handle;
-    };
-
-    const defineHostFunction = (name: string, fn: (...args: JSValueHandle[]) => JSValueHandle) => {
-        const handle = vm.newFunction(name, fn);
-        vm.global.setProp(name, handle);
-        handle.dispose();
-    };
-    defineHostFunction('dnsResolve', (hostname) => toHandle(
-        hostValues && hostname?.isString ? hostValues.dnsResolve(hostname.toString()) : null
-    ));
-    defineHostFunction('myIpAddress', () => toHandle(hostValues?.myIpAddress() ?? '127.0.0.1'));
-
-    let findProxyForUrl: JSValueHandle;
-    deadline = Date.now() + PAC_EXECUTION_TIMEOUT_MS;
-    try {
-        vm.evalCode(PAC_UTILS_SCRIPT, 'pac-utils.js').dispose();
-        vm.evalCode(script, 'proxy.pac').dispose();
-        findProxyForUrl = vm.global.getProp('FindProxyForURL');
-    } catch {
-        // PAC errors may contain arbitrary content, so we don't expose them
-        throw new Error('PAC script could not be loaded');
-    }
-    if (findProxyForUrl.typeof !== 'function') {
-        throw new Error('PAC script does not define FindProxyForURL');
-    }
-
-    return (url, host, values) => {
-        hostValues = values;
-        const args = [vm.newString(url), vm.newString(host)];
-        deadline = Date.now() + PAC_EXECUTION_TIMEOUT_MS;
-        try {
-            const result = vm.callFunction(findProxyForUrl, vm.undefined, ...args);
-            try {
-                return result.isString ? result.toString() : undefined;
-            } finally {
-                result.dispose();
-            }
-        } finally {
-            hostValues = undefined;
-            args.forEach((arg) => arg.dispose());
-            returnedHandles.splice(0).forEach((handle) => handle.dispose());
-        }
-    };
-}
-
 // HTTP proxies are always used via CONNECT, like our non-PAC proxy support:
 const PAC_PROXY_SCHEMES: { [type: string]: string | undefined } = {
     PROXY: 'http',
@@ -271,61 +124,20 @@ export class PacProxyAgent extends Agent {
 
     private getPacScript() {
         if (!this.pacScript) {
-            this.pacScript = fetchPacFile(this.pacUrl, this.ca).then(loadPacScript);
+            this.pacScript = fetchPacFile(this.pacUrl, this.ca).then((script) => ({
+                script,
+                hash: crypto.createHash('sha256').update(script).digest('hex')
+            }));
             this.pacScript.catch(() => { this.pacScript = undefined; });
         }
         return this.pacScript;
     }
 
     private async findProxies(targetUrl: URL): Promise<string[]> {
-        const runPacScript = await this.getPacScript();
+        const pac = await this.getPacScript();
         const targetHostname = targetUrl.hostname.replace(/^\[|\]$/g, '');
 
-        // Like browsers, if the PAC needs a value we don't have yet (DNS for the target, or our
-        // local IP) we look it up and then run the PAC again. DNS is only allowed for the target.
-        let targetIp: string | null | undefined = net.isIPv4(targetHostname)
-            ? targetHostname
-            : undefined;
-        let localIp = getCachedLocalIpv4();
-
-        let result: unknown;
-        for (let attempt = 0; attempt < 2; attempt++) {
-            let neededTargetIp = false;
-            let neededLocalIp = false;
-            let error: unknown;
-
-            try {
-                result = runPacScript(targetUrl.href, targetHostname, {
-                    dnsResolve: (hostname) => {
-                        if (net.isIPv4(hostname)) return hostname;
-                        if (hostname !== targetHostname) return null;
-                        if (targetIp === undefined) neededTargetIp = true;
-                        return targetIp ?? null;
-                    },
-                    myIpAddress: () => {
-                        if (localIp === undefined) neededLocalIp = true;
-                        return localIp ?? '127.0.0.1';
-                    }
-                });
-            } catch (e) {
-                error = e;
-            }
-
-            // The PAC may have failed only because it was missing values, so we rerun even after
-            // errors. The VM stays usable after interrupts & OOMs, and reruns are limited to one.
-            const needsRerun = (neededTargetIp || neededLocalIp) && attempt === 0;
-            if (error && !needsRerun) {
-                this.pacScript = undefined; // We start from a clean VM next time
-                throw new Error('PAC script execution failed');
-            }
-            if (!needsRerun) break;
-
-            [targetIp, localIp] = await Promise.all([
-                neededTargetIp ? lookupIpv4(targetHostname) : targetIp,
-                neededLocalIp ? getLocalIpv4() : localIp
-            ]);
-        }
-
+        const { result } = await runPacScript(pac, targetUrl.href, targetHostname);
         if (typeof result !== 'string') throw new Error('PAC script returned an invalid result');
 
         const proxies = result.split(';').map((proxy) => proxy.trim()).filter(Boolean);
@@ -351,7 +163,6 @@ export class PacProxyAgent extends Agent {
             }
         }
 
-        // Proxy details may include sensitive internal config, so we don't include them here:
         throw new AggregateError(errors,
             `Failed to connect to ${targetUrl.host} via any of ${proxies.length} PAC proxies`
         );
@@ -368,7 +179,7 @@ export class PacProxyAgent extends Agent {
             const socket = opts.secureEndpoint ? tls.connect(opts) : net.connect(opts);
             try {
                 await once(socket, 'connect', {
-                    signal: AbortSignal.timeout(DIRECT_CONNECT_TIMEOUT_MS)
+                    signal: AbortSignal.timeout(CONNECT_TIMEOUT_MS)
                 });
             } catch (e) {
                 socket.destroy();
@@ -389,6 +200,22 @@ export class PacProxyAgent extends Agent {
                 ? new SocksProxyAgent(proxyUrl, proxyOptions)
                 : new ConnectProxyAgent(proxyUrl, proxyOptions);
 
-        return proxyAgent.connect(req, opts);
+        const connection = proxyAgent.connect(req, opts);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            return await Promise.race([
+                connection,
+                new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => reject(
+                        errorWithCode('PAC proxy connection timed out', 'ETIMEDOUT')
+                    ), CONNECT_TIMEOUT_MS);
+                })
+            ]);
+        } catch (e) {
+            connection.then((socket) => socket.destroy(), () => {});
+            throw e;
+        } finally {
+            clearTimeout(timer);
+        }
     }
 }

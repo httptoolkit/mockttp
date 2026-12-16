@@ -21,9 +21,10 @@ function dnsDomainLevels(host) {
     return String(host).split('.').length - 1;
 }
 
+// Like browsers, other regex syntax is left as-is, so e.g. (a|b) and [0-9] work:
 function shExpMatch(str, shexp) {
     const pattern = String(shexp)
-        .replace(/[.+^$(){}|[\]\\]/g, '\\$&')
+        .replace(/\./g, '\\.')
         .replace(/\*/g, '.*')
         .replace(/\?/g, '.');
     return new RegExp('^' + pattern + '$').test(String(str));

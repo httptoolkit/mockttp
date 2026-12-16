@@ -9,10 +9,18 @@ declare module 'quickjs-wasi' {
         dispose(): void;
     }
 
+    export const Intrinsics: {
+        readonly DATE: number;
+        readonly EVAL: number;
+        readonly REGEXP: number;
+    };
+
     export class QuickJS {
         static create(options: {
             wasm: WebAssembly.Module | BufferSource,
             memoryLimit?: number,
+            maxStackSize?: number,
+            intrinsics?: number,
             interruptHandler?: () => boolean
         }): Promise<QuickJS>;
 
