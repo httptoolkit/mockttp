@@ -97,19 +97,17 @@ const resolveIpv4 = (hostname: string) =>
         dns.promises.lookup(hostname, { family: 4 }).then(({ address }) => address, () => null)
     );
 
-// Like a failed lookup, lookups after the deadline return null, so slow DNS can't block scripts.
+// Like a failed lookup, lookups beyond the time budget return null, so slow DNS can't block scripts.
 // Slow lookups still complete in the background though, so later runs can use the result.
-async function lookupIpv4(hostname: string, deadline: number): Promise<string | null> {
+async function lookupIpv4(hostname: string, timeoutMs: number): Promise<string | null> {
     const fixedIp = getFixedIpv4(hostname);
     if (fixedIp) return fixedIp;
-
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) return null;
+    if (timeoutMs <= 0) return null;
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     return Promise.race([
         resolveIpv4(hostname),
-        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), remaining); })
+        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs); })
     ]).finally(() => clearTimeout(timer));
 }
 
@@ -268,7 +266,8 @@ class PacRunner {
 
         worker.ref();
         worker.postMessage(request);
-        const dnsDeadline = Date.now() + DNS_LOOKUP_BUDGET_MS;
+        // Only time spent waiting for DNS counts, so slow loading or a busy event loop can't use it up:
+        let dnsBudgetMs = DNS_LOOKUP_BUDGET_MS;
 
         try {
             return await new Promise<PacWorkerResponse>((resolve, reject) => {
@@ -279,9 +278,11 @@ class PacRunner {
                 }, WORKER_RUN_TIMEOUT_MS);
 
                 const answerLookup = async (message: Extract<PacWorkerMessage, { type: 'lookup' | 'local-ip' }>) => {
+                    const lookupStart = Date.now();
                     const answer = message.type === 'local-ip'
                         ? await getLocalIpv4()
-                        : await lookupIpv4(message.hostname, dnsDeadline);
+                        : await lookupIpv4(message.hostname, dnsBudgetMs);
+                    if (message.type === 'lookup') dnsBudgetMs -= Date.now() - lookupStart;
                     if (isDone) return;
 
                     if (answer === null) {

@@ -161,7 +161,9 @@ export class PacProxyAgent extends Agent {
         }
 
         throw new AggregateError(errors,
-            `Failed to connect to ${targetUrl.host} via any of ${proxies.length} PAC proxies`
+            `Failed to connect to ${targetUrl.host} via any of ${proxies.length} PAC proxies (${
+                errors.map((e) => e.message).join(', ')
+            })`
         );
     }
 

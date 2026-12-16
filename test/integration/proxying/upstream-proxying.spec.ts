@@ -830,15 +830,26 @@ nodeOnly(() => {
                 });
             };
 
-            // Goes direct to the remote server if the condition holds, or fails if not:
-            const expectPacCondition = async (condition: string, topLevel = '') => {
+            // Goes direct to the remote server if all conditions hold, or fails, reporting which didn't:
+            const expectPacCondition = async (condition: string | string[], topLevel = '') => {
+                const conditions = [condition].flat();
                 await remoteServer.forGet('/remote-response').thenReply(200, 'Remote response');
+                const start = Date.now();
                 const response = await requestWithPac(`${topLevel}
                     function FindProxyForURL(url, host) {
-                        return (${condition}) === true ? "DIRECT" : "PROXY invalid-proxy.invalid:8080";
+                        var failed = [${conditions.map((c) => `(${c}) === true`).join(', ')}]
+                            .map(function (passed, i) { return passed ? null : i; })
+                            .filter(function (i) { return i !== null; });
+                        return failed.length ? "PROXY failed-" + failed.join("-") + ".invalid:8080" : "DIRECT";
                     }
                 `, remoteServer.urlFor('/remote-response'));
-                expect(response.body).to.equal('Remote response', `Expected ${condition} to be true`);
+
+                const body: string = response.body;
+                const failed = body.match(/failed-([\d-]+)\.invalid/)?.[1].split('-').map(Number) ?? [];
+                expect(body).to.equal('Remote response',
+                    `Expected ${failed.length ? failed.map((i) => conditions[i]).join(', ') : condition} ` +
+                    `to be true (after ${Date.now() - start}ms)`
+                );
             };
 
             it("should forward traffic to intermediateProxy using PAC file", async () => {
@@ -1136,14 +1147,26 @@ nodeOnly(() => {
 
                 it("should stop waiting for PAC DNS lookups after a short time", async () => {
                     const start = Date.now();
-                    await expectPacCondition(`
-                        dnsResolve("a.${id}.fast.test") === "10.1.2.3" &&
-                        dnsResolve("a.${id}.slow.test") === null &&
-                        dnsResolve("b.${id}.fast.test") === null &&
-                        dnsResolve("localhost") === "127.0.0.1" &&
-                        dnsResolve("10.0.0.1") === "10.0.0.1"
-                    `);
+                    await expectPacCondition([
+                        `dnsResolve("a.${id}.fast.test") === "10.1.2.3"`,
+                        `dnsResolve("a.${id}.slow.test") === null`,
+                        `dnsResolve("b.${id}.fast.test") === null`,
+                        'dnsResolve("localhost") === "127.0.0.1"',
+                        'dnsResolve("10.0.0.1") === "10.0.0.1"'
+                    ]);
                     expect(Date.now() - start).to.be.within(500, 1000);
+                });
+
+                it("should only count time spent waiting for DNS against the PAC DNS time limit", async () => {
+                    const start = Date.now();
+                    await expectPacCondition([
+                        `dnsResolve("${id}.slow.test") === null`,
+                        `dnsResolve("${id}.fast.test") === null`
+                    ], `
+                        var start = Date.now();
+                        while (Date.now() - start < 100);
+                    `);
+                    expect(Date.now() - start).to.be.at.least(600);
                 });
 
                 it("should pre-resolve the target hostname, only if the PAC script uses DNS", async () => {
@@ -1213,7 +1236,7 @@ nodeOnly(() => {
                     'isInNet("10.1.2.3", "10.0.0.0", "255.0.0.0")',
                     '!isInNet("11.1.2.3", "10.0.0.0", "255.0.0.0")',
                     `${JSON.stringify(localIps)}.includes(myIpAddress())`
-                ].join(' && '));
+                ]);
             });
 
             it("should support the PAC date & time functions", async () => {
@@ -1232,7 +1255,7 @@ nodeOnly(() => {
                     'timeRange(10, 30, 15, 10, 30, 16, "GMT")',
                     '!timeRange(10, 30, 16, 10, 30, 20, "GMT")',
                     'timeRange(new Date().getHours())' // Local time
-                ].join(' && '), `
+                ], `
                     // Tuesday 15th December 2026, 10:30:15 GMT:
                     var RealDate = Date;
                     Date = class extends RealDate {
