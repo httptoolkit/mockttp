@@ -1,9 +1,9 @@
-import * as path from 'path';
 import * as net from 'net';
 import * as os from 'os';
 import * as dns from 'dns';
 import * as dgram from 'dgram';
 import { Worker } from 'worker_threads';
+import { once } from 'events';
 
 import {
     PacWorkerRequest,
@@ -17,7 +17,7 @@ import {
     ipv4ToInt
 } from './pac-protocol';
 
-// Scripts normally stop themselves within 100ms to load and 100ms to run, plus at most
+// Scripts normally stop themselves within 200ms to load and 200ms to run, plus at most
 // DNS_LOOKUP_BUDGET_MS waiting for DNS. This is the backstop for anything QuickJS can't interrupt,
 // at which point we kill the whole worker:
 const WORKER_RUN_TIMEOUT_MS = 1000;
@@ -32,9 +32,17 @@ const MAX_QUEUED_RUNS = 1000;
 const MAX_FAILED_SCRIPTS = 1000;
 
 export interface PacScript {
-    hash: string;
+    // Identifies the PAC configuration (not the content, which a hostile server could vary):
+    key: string;
     script: string;
+    usesDns: boolean;
 }
+
+// The functions that can trigger DNS lookups (our helpers all use dnsResolve):
+const PAC_DNS_FUNCTION_REGEX = /\b(dnsResolve|isResolvable|isInNet)\b/;
+
+export const createPacScript = (key: string, script: string): PacScript =>
+    ({ key, script, usesDns: PAC_DNS_FUNCTION_REGEX.test(script) });
 
 export type PacRunResult = Extract<PacWorkerResponse, { type: 'result' }>;
 
@@ -79,20 +87,28 @@ class ExpiringCache<T> {
 
 const dnsCache = new ExpiringCache<string | null>(DNS_CACHE_MS, MAX_DNS_CACHE_ENTRIES);
 
+const getFixedIpv4 = (hostname: string) =>
+    net.isIPv4(hostname) ? hostname
+    : hostname.toLowerCase() === 'localhost' ? '127.0.0.1'
+    : undefined;
+
+const resolveIpv4 = (hostname: string) =>
+    dnsCache.get(hostname.toLowerCase(), () =>
+        dns.promises.lookup(hostname, { family: 4 }).then(({ address }) => address, () => null)
+    );
+
 // Like a failed lookup, lookups after the deadline return null, so slow DNS can't block scripts.
 // Slow lookups still complete in the background though, so later runs can use the result.
 async function lookupIpv4(hostname: string, deadline: number): Promise<string | null> {
-    if (net.isIPv4(hostname)) return hostname;
-    if (hostname.toLowerCase() === 'localhost') return '127.0.0.1';
+    const fixedIp = getFixedIpv4(hostname);
+    if (fixedIp) return fixedIp;
 
     const remaining = deadline - Date.now();
     if (remaining <= 0) return null;
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     return Promise.race([
-        dnsCache.get(hostname.toLowerCase(), () =>
-            dns.promises.lookup(hostname, { family: 4 }).then(({ address }) => address, () => null)
-        ),
+        resolveIpv4(hostname),
         new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), remaining); })
     ]).finally(() => clearTimeout(timer));
 }
@@ -134,18 +150,22 @@ const getLocalIpv4 = () => localIpCache.get('', lookupLocalIpv4);
 class PacRunner {
 
     private worker: Promise<RunningWorker> | undefined;
-    private failedScripts = new Map<string, number>(); // Hash to retry time, oldest first
+    private failedScripts = new Map<string, number>(); // Key to retry time, oldest first
 
     private queue: QueuedRun[] = [];
     private isProcessing = false;
 
     run(pac: PacScript, url: string, host: string): Promise<PacRunResult> {
-        if (this.hasFailed(pac.hash)) {
+        if (this.hasFailed(pac.key)) {
             return Promise.reject(new Error('PAC script previously failed'));
         }
         if (this.queue.length >= MAX_QUEUED_RUNS) {
             return Promise.reject(new Error('Too many queued PAC script runs'));
         }
+
+        // Most DNS-using scripts look up the target, so we start that early, in parallel with
+        // other queued runs. We don't otherwise, to avoid leaking hostnames to DNS unnecessarily.
+        if (pac.usesDns && !net.isIP(host) && !getFixedIpv4(host)) resolveIpv4(host);
 
         return new Promise((resolve, reject) => {
             this.queue.push({ pac, url, host, resolve, reject });
@@ -171,14 +191,14 @@ class PacRunner {
     }
 
     private async execute({ pac, url, host }: QueuedRun): Promise<PacRunResult> {
-        if (this.hasFailed(pac.hash)) throw new Error('PAC script previously failed');
+        if (this.hasFailed(pac.key)) throw new Error('PAC script previously failed');
 
         let response: PacWorkerResponse;
         try {
-            response = await this.send({ hash: pac.hash, script: pac.script, url, host });
+            response = await this.send({ key: pac.key, script: pac.script, url, host });
         } catch (e) {
             if (!(e instanceof ScriptFailure)) throw e;
-            this.recordFailedScript(pac.hash);
+            this.recordFailedScript(pac.key);
             throw new Error('PAC script execution failed');
         }
 
@@ -187,13 +207,13 @@ class PacRunner {
         return response;
     }
 
-    private hasFailed(hash: string) {
-        return (this.failedScripts.get(hash) ?? 0) > Date.now();
+    private hasFailed(key: string) {
+        return (this.failedScripts.get(key) ?? 0) > Date.now();
     }
 
-    private recordFailedScript(hash: string) {
-        this.failedScripts.delete(hash);
-        this.failedScripts.set(hash, Date.now() + FAILED_SCRIPT_RETRY_MS);
+    private recordFailedScript(key: string) {
+        this.failedScripts.delete(key);
+        this.failedScripts.set(key, Date.now() + FAILED_SCRIPT_RETRY_MS);
         if (this.failedScripts.size > MAX_FAILED_SCRIPTS) {
             this.failedScripts.delete(this.failedScripts.keys().next().value!);
         }
@@ -201,35 +221,40 @@ class PacRunner {
 
     private getWorker(): Promise<RunningWorker> {
         if (!this.worker) {
-            const sharedState = new SharedArrayBuffer(STATE_SIZE * Int32Array.BYTES_PER_ELEMENT);
-            const worker = new Worker(path.join(__dirname, 'pac-worker.js'), {
-                workerData: { sharedState },
-                resourceLimits: { maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 16 }
-            });
-            worker.unref(); // Only ref'd while running something
-
-            const workerPromise = new Promise<RunningWorker>((resolve, reject) => {
-                const timer = setTimeout(reject, WORKER_STARTUP_TIMEOUT_MS);
-                worker.once('message', () => {
-                    clearTimeout(timer);
-                    resolve({ worker, state: new Int32Array(sharedState) });
-                });
-                worker.once('exit', reject);
+            const workerPromise: Promise<RunningWorker> = this.startWorker(() => {
+                if (this.worker === workerPromise) this.resetWorker();
             }).catch(() => {
                 if (this.worker === workerPromise) this.worker = undefined;
-                worker.terminate();
                 // This isn't the fault of any one script, so it's not a ScriptFailure
                 throw new Error('PAC worker could not be started');
             });
             this.worker = workerPromise;
-
-            // Failures while running are handled per-run, but the worker can fail at any time:
-            worker.on('error', () => {});
-            worker.once('exit', () => {
-                if (this.worker === workerPromise) this.resetWorker();
-            });
         }
         return this.worker;
+    }
+
+    private async startWorker(onExit: () => void): Promise<RunningWorker> {
+        const { PAC_WORKER_SOURCE } = await import('./pac-worker-source');
+
+        const sharedState = new SharedArrayBuffer(STATE_SIZE * Int32Array.BYTES_PER_ELEMENT);
+        const worker = new Worker(PAC_WORKER_SOURCE, {
+            eval: true,
+            workerData: { sharedState },
+            resourceLimits: { maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 16 }
+        });
+        worker.unref(); // Only ref'd while running something
+
+        // Failures while running are handled per-run, but the worker can fail at any time:
+        worker.on('error', () => {});
+        worker.once('exit', onExit);
+
+        try {
+            await once(worker, 'message', { signal: AbortSignal.timeout(WORKER_STARTUP_TIMEOUT_MS) });
+        } catch (e) {
+            worker.terminate();
+            throw e;
+        }
+        return { worker, state: new Int32Array(sharedState) };
     }
 
     private resetWorker() {

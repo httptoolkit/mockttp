@@ -1120,6 +1120,7 @@ nodeOnly(() => {
 
                         lookups.push(hostname);
                         if (hostname.endsWith('.fast.test')) return { address: '10.1.2.3', family: 4 };
+                        if (hostname.endsWith('.local.test')) return { address: '127.0.0.1', family: 4 };
                         if (hostname.endsWith('.delayed.test')) {
                             await delay(700);
                             return { address: '10.4.5.6', family: 4 };
@@ -1143,6 +1144,24 @@ nodeOnly(() => {
                         dnsResolve("10.0.0.1") === "10.0.0.1"
                     `);
                     expect(Date.now() - start).to.be.within(500, 1000);
+                });
+
+                it("should pre-resolve the target hostname, only if the PAC script uses DNS", async () => {
+                    const targetUrl = (name: string) =>
+                        `http://${name}.${id}.local.test:${remoteServer.port}/`;
+
+                    await requestWithPac(
+                        `function FindProxyForURL(url, host) { return "DIRECT"; }`,
+                        targetUrl('a')
+                    );
+                    expect(lookups).to.deep.equal([]);
+
+                    // Never actually called, but mentioned, so the target is resolved anyway:
+                    await requestWithPac(
+                        `function FindProxyForURL(url, host) { return true ? "DIRECT" : dnsResolve(host); }`,
+                        targetUrl('b')
+                    );
+                    expect(lookups).to.deep.equal([`b.${id}.local.test`]);
                 });
 
                 it("should cache PAC DNS lookups, including those that were too slow", async () => {
@@ -1310,9 +1329,11 @@ nodeOnly(() => {
                         this.timeout(5000);
                         const start = Date.now();
 
+                        // Failures are remembered per PAC URL, so each test needs its own:
                         const response = await requestWithPac(
                             `${topLevel}; function FindProxyForURL(url, host) { ${body} }`,
-                            remoteServer.urlFor('/')
+                            remoteServer.urlFor('/'),
+                            `/${description.replace(/\W+/g, '-')}.pac`
                         );
 
                         expect(response.statusCode).to.equal(502);
@@ -1384,6 +1405,39 @@ nodeOnly(() => {
                     } finally {
                         clearInterval(ticker);
                     }
+                });
+
+                it("should remember failures even if the PAC file changes", async function () {
+                    this.timeout(5000);
+                    let fetchCount = 0;
+                    await remoteServer.forGet('/varying.pac').always().thenCallback(() => ({
+                        statusCode: 200,
+                        body: `// Version ${fetchCount++}
+                            function FindProxyForURL() { var x = (1n << 60002n) - 1n; for (;;) x.toString(); }`
+                    }));
+                    await server.forAnyRequest().thenPassThrough({
+                        proxyConfig: { proxyUrl: `pac+${remoteServer.urlFor('/varying.pac')}` }
+                    });
+
+                    const timedRequest = async () => {
+                        const start = Date.now();
+                        const response = await request.get({
+                            url: remoteServer.urlFor('/'),
+                            headers: { connection: 'close' },
+                            simple: false,
+                            resolveWithFullResponse: true
+                        });
+                        return { response, duration: Date.now() - start };
+                    };
+
+                    const first = await timedRequest();
+                    expect(first.response.statusCode).to.equal(502);
+                    expect(first.duration).to.be.greaterThan(900);
+
+                    const second = await timedRequest();
+                    expect(fetchCount).to.equal(2);
+                    expect(second.response.statusCode).to.equal(502);
+                    expect(second.duration).to.be.lessThan(200);
                 });
 
                 it("should contain stack overflows within the PAC script", async () => {

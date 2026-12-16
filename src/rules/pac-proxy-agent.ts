@@ -2,7 +2,6 @@ import * as net from 'net';
 import * as tls from 'tls';
 import * as http from 'http';
 import * as https from 'https';
-import * as crypto from 'crypto';
 import { once } from 'events';
 import type { Duplex } from 'stream';
 
@@ -10,7 +9,7 @@ import { Agent, AgentConnectOpts } from 'agent-base';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 
 import { ConnectProxyAgent } from './connect-proxy-agent';
-import { runPacScript, PacScript } from './pac-runner';
+import { runPacScript, createPacScript, PacScript } from './pac-runner';
 
 // PAC files are untrusted code, so everything about them is tightly limited:
 const PAC_FETCH_TIMEOUT_MS = 10_000;
@@ -124,10 +123,8 @@ export class PacProxyAgent extends Agent {
 
     private getPacScript() {
         if (!this.pacScript) {
-            this.pacScript = fetchPacFile(this.pacUrl, this.ca).then((script) => ({
-                script,
-                hash: crypto.createHash('sha256').update(script).digest('hex')
-            }));
+            this.pacScript = fetchPacFile(this.pacUrl, this.ca)
+                .then((script) => createPacScript(this.pacUrl.href, script));
             this.pacScript.catch(() => { this.pacScript = undefined; });
         }
         return this.pacScript;

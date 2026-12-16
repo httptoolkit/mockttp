@@ -1,7 +1,7 @@
 // Shared between the main thread (pac-runner) and the PAC worker (pac-worker).
 
 export interface PacWorkerRequest {
-    hash: string;
+    key: string;
     script: string;
     url: string;
     host: string;

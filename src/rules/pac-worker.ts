@@ -1,7 +1,9 @@
 import { parentPort, workerData } from 'worker_threads';
-import { readFile } from 'fs/promises';
+import { brotliDecompress } from 'zlib';
+import { promisify } from 'util';
 
-import type { JSValueHandle } from 'quickjs-wasi';
+import { QuickJS, Intrinsics, JSValueHandle } from 'quickjs-wasi';
+import QUICKJS_WASM_BROTLI_BASE64 from 'quickjs-wasi/quickjs.wasm';
 
 import { PAC_UTILS_SCRIPT } from './pac-utils';
 import {
@@ -17,8 +19,10 @@ import {
 
 // Runs PAC scripts in QuickJS, in a worker thread so that the main thread can kill it if a script
 // blocks for too long. QuickJS's own interrupts are the normal limit, but can't catch everything.
+// This is bundled at build time into a single self-contained script, with the wasm inlined, so
+// that it works even when Mockttp itself is bundled.
 
-const PAC_EXECUTION_TIMEOUT_MS = 100;
+const PAC_EXECUTION_TIMEOUT_MS = 200;
 const PAC_MEMORY_LIMIT_BYTES = 8 * 1024 * 1024;
 const PAC_STACK_LIMIT_BYTES = 256 * 1024;
 const PAC_MAX_RESULT_LENGTH = 64 * 1024;
@@ -39,19 +43,15 @@ function lookupFromMainThread(message: Extract<PacWorkerMessage, { type: 'lookup
         : null;
 }
 
-const quickJsSetup = Promise.all([
-    import('quickjs-wasi'),
-    readFile(require.resolve('quickjs-wasi/quickjs.wasm')).then((wasm) => WebAssembly.compile(wasm))
-]);
+const quickJsModule = promisify(brotliDecompress)(Buffer.from(QUICKJS_WASM_BROTLI_BASE64, 'base64'))
+    .then((wasm) => WebAssembly.compile(wasm));
 
 type LoadedPac = (url: string, host: string) => PacWorkerResponse;
 
 async function loadPac(script: string): Promise<LoadedPac> {
-    const [{ QuickJS, Intrinsics }, wasm] = await quickJsSetup;
-
     let deadline = 0;
     const vm = await QuickJS.create({
-        wasm,
+        wasm: await quickJsModule,
         memoryLimit: PAC_MEMORY_LIMIT_BYTES,
         // Without this, deep recursion overflows the host stack and corrupts the VM:
         maxStackSize: PAC_STACK_LIMIT_BYTES,
@@ -117,12 +117,13 @@ async function loadPac(script: string): Promise<LoadedPac> {
 }
 
 // Scripts are shared by every connection using the same PAC file, most recently used last:
-const loadedPacs = new Map<string, LoadedPac>();
+const loadedPacs = new Map<string, { script: string, pac: LoadedPac }>();
 
-async function handleRequest({ hash, script, url, host }: PacWorkerRequest): Promise<PacWorkerResponse> {
-    let pac = loadedPacs.get(hash);
-    loadedPacs.delete(hash);
+async function handleRequest({ key, script, url, host }: PacWorkerRequest): Promise<PacWorkerResponse> {
+    const loaded = loadedPacs.get(key);
+    loadedPacs.delete(key);
 
+    let pac = loaded?.script === script ? loaded.pac : undefined;
     if (!pac) {
         try {
             pac = await loadPac(script);
@@ -135,7 +136,7 @@ async function handleRequest({ hash, script, url, host }: PacWorkerRequest): Pro
 
     // Failures may leave a VM in a bad state, so we only keep VMs that worked:
     if (response.type === 'result') {
-        loadedPacs.set(hash, pac);
+        loadedPacs.set(key, { script, pac });
         if (loadedPacs.size > MAX_LOADED_SCRIPTS) {
             loadedPacs.delete(loadedPacs.keys().next().value!);
         }
@@ -144,7 +145,7 @@ async function handleRequest({ hash, script, url, host }: PacWorkerRequest): Pro
     return response;
 }
 
-quickJsSetup.then(() => {
+quickJsModule.then(() => {
     parentPort!.on('message', async (request: PacWorkerRequest) => {
         postMessage(await handleRequest(request));
     });

@@ -1,3 +1,9 @@
+// Inlined as base64-encoded brotli-compressed data when bundling the PAC worker:
+declare module 'quickjs-wasi/quickjs.wasm' {
+    const wasmBrotliBase64: string;
+    export default wasmBrotliBase64;
+}
+
 // ESM-only with types that our module resolution can't load, so we declare the parts we use here:
 declare module 'quickjs-wasi' {
     export class JSValueHandle {
