@@ -23,6 +23,8 @@ import {
 const WORKER_RUN_TIMEOUT_MS = 1000;
 const DNS_LOOKUP_BUDGET_MS = 500;
 const WORKER_STARTUP_TIMEOUT_MS = 10_000;
+const DNS_CACHE_MS = 60_000;
+const MAX_DNS_CACHE_ENTRIES = 1000;
 const LOCAL_IP_CACHE_MS = 10_000;
 
 const FAILED_SCRIPT_RETRY_MS = 10_000;
@@ -52,7 +54,33 @@ interface RunningWorker {
 // Thrown when a script must be blocked from running again:
 class ScriptFailure extends Error {}
 
+// Caches results briefly, sharing them with concurrent callers. Oldest entries first.
+class ExpiringCache<T> {
+    private entries = new Map<string, { value: Promise<T>, expires: number }>();
+
+    constructor(
+        private readonly ttlMs: number,
+        private readonly maxEntries: number
+    ) {}
+
+    get(key: string, load: () => Promise<T>): Promise<T> {
+        const entry = this.entries.get(key);
+        if (entry && entry.expires > Date.now()) return entry.value;
+
+        this.entries.delete(key);
+        const value = load();
+        this.entries.set(key, { value, expires: Date.now() + this.ttlMs });
+        if (this.entries.size > this.maxEntries) {
+            this.entries.delete(this.entries.keys().next().value!);
+        }
+        return value;
+    }
+}
+
+const dnsCache = new ExpiringCache<string | null>(DNS_CACHE_MS, MAX_DNS_CACHE_ENTRIES);
+
 // Like a failed lookup, lookups after the deadline return null, so slow DNS can't block scripts.
+// Slow lookups still complete in the background though, so later runs can use the result.
 async function lookupIpv4(hostname: string, deadline: number): Promise<string | null> {
     if (net.isIPv4(hostname)) return hostname;
     if (hostname.toLowerCase() === 'localhost') return '127.0.0.1';
@@ -62,7 +90,9 @@ async function lookupIpv4(hostname: string, deadline: number): Promise<string | 
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     return Promise.race([
-        dns.promises.lookup(hostname, { family: 4 }).then(({ address }) => address, () => null),
+        dnsCache.get(hostname.toLowerCase(), () =>
+            dns.promises.lookup(hostname, { family: 4 }).then(({ address }) => address, () => null)
+        ),
         new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), remaining); })
     ]).finally(() => clearTimeout(timer));
 }
@@ -92,13 +122,8 @@ async function lookupLocalIpv4(): Promise<string> {
     return getInterfaceIpv4();
 }
 
-let localIpCache: { lookup: Promise<string>, expires: number } | undefined;
-function getLocalIpv4(): Promise<string> {
-    if (!localIpCache || localIpCache.expires < Date.now()) {
-        localIpCache = { lookup: lookupLocalIpv4(), expires: Date.now() + LOCAL_IP_CACHE_MS };
-    }
-    return localIpCache.lookup;
-}
+const localIpCache = new ExpiringCache<string>(LOCAL_IP_CACHE_MS, 1);
+const getLocalIpv4 = () => localIpCache.get('', lookupLocalIpv4);
 
 /**
  * Runs PAC scripts one at a time in a single, lazily started worker. If a script blocks the

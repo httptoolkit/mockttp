@@ -823,6 +823,8 @@ nodeOnly(() => {
 
                 return request.get({
                     url: targetUrl,
+                    // Each request gets a fresh connection, and so fresh PAC agent & results:
+                    headers: { connection: 'close' },
                     simple: false,
                     resolveWithFullResponse: true
                 });
@@ -1104,28 +1106,60 @@ nodeOnly(() => {
                 `);
             });
 
-            it("should stop waiting for PAC DNS lookups after a short time", async () => {
+            describe("with simulated DNS", () => {
                 const realLookup = dns.promises.lookup;
-                const fakeLookup = async (hostname: string, options: dns.LookupOptions) => {
-                    if (hostname.endsWith('.fast.test')) return { address: '10.1.2.3', family: 4 };
-                    if (hostname.endsWith('.slow.test')) return new Promise<never>(() => {});
-                    return realLookup(hostname, options);
-                };
-                dns.promises.lookup = fakeLookup as typeof realLookup;
+                let lookups: string[];
+                // Results are cached across runs, so each test uses its own unique hostnames:
+                let id: string;
 
-                try {
+                beforeEach(() => {
+                    lookups = [];
+                    id = `t${Date.now()}`;
+                    const fakeLookup = async (hostname: string, options: dns.LookupOptions) => {
+                        if (!hostname.endsWith('.test')) return realLookup(hostname, options);
+
+                        lookups.push(hostname);
+                        if (hostname.endsWith('.fast.test')) return { address: '10.1.2.3', family: 4 };
+                        if (hostname.endsWith('.delayed.test')) {
+                            await delay(700);
+                            return { address: '10.4.5.6', family: 4 };
+                        }
+                        return new Promise<never>(() => {}); // Never resolves
+                    };
+                    dns.promises.lookup = fakeLookup as typeof realLookup;
+                });
+
+                afterEach(() => {
+                    dns.promises.lookup = realLookup;
+                });
+
+                it("should stop waiting for PAC DNS lookups after a short time", async () => {
                     const start = Date.now();
                     await expectPacCondition(`
-                        dnsResolve("a.fast.test") === "10.1.2.3" &&
-                        dnsResolve("a.slow.test") === null &&
-                        dnsResolve("b.fast.test") === null &&
+                        dnsResolve("a.${id}.fast.test") === "10.1.2.3" &&
+                        dnsResolve("a.${id}.slow.test") === null &&
+                        dnsResolve("b.${id}.fast.test") === null &&
                         dnsResolve("localhost") === "127.0.0.1" &&
                         dnsResolve("10.0.0.1") === "10.0.0.1"
                     `);
                     expect(Date.now() - start).to.be.within(500, 1000);
-                } finally {
-                    dns.promises.lookup = realLookup;
-                }
+                });
+
+                it("should cache PAC DNS lookups, including those that were too slow", async () => {
+                    await expectPacCondition(`
+                        dnsResolve("${id}.fast.test") === "10.1.2.3" &&
+                        dnsResolve("${id}.delayed.test") === null
+                    `);
+                    await delay(300); // Let the delayed lookup complete
+
+                    const start = Date.now();
+                    await expectPacCondition(`
+                        dnsResolve("${id}.fast.test") === "10.1.2.3" &&
+                        dnsResolve("${id}.delayed.test") === "10.4.5.6"
+                    `);
+                    expect(Date.now() - start).to.be.lessThan(200);
+                    expect(lookups).to.deep.equal([`${id}.fast.test`, `${id}.delayed.test`]);
+                });
             });
 
             it("should only show the target origin to the PAC script", async () => {
