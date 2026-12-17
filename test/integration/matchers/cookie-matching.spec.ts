@@ -1,4 +1,5 @@
 import _ from 'lodash';
+import * as net from 'net';
 import { getLocal } from "../../..";
 import { expect, isNode } from "../../test-utils";
 import request from 'request-promise-native';
@@ -111,4 +112,29 @@ describe("Cookie matching", function () {
         const body = await requestWithCookies(server.url);
         expect(body).to.equal('did not match cookie');
     });
+
+    if (isNode) {
+        it("should match requests with multiple Cookie headers", async () => {
+            const response = await new Promise<string>((resolve, reject) => {
+                const socket = net.connect(server.port, '127.0.0.1', () => {
+                    socket.write(
+                        'GET / HTTP/1.1\r\n' +
+                        `Host: localhost:${server.port}\r\n` +
+                        'Cookie: first=1\r\n' +
+                        'Cookie: second=2\r\n' +
+                        'Connection: close\r\n' +
+                        '\r\n'
+                    );
+                });
+                let data = '';
+                socket.setEncoding('utf8');
+                socket.on('data', chunk => { data += chunk; });
+                socket.on('end', () => resolve(data));
+                socket.on('error', reject);
+            });
+
+            expect(response).to.include('200 OK');
+            expect(response).to.include('matched both cookies');
+        });
+    }
 });

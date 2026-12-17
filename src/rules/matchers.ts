@@ -539,11 +539,16 @@ export class CookieMatcher extends Serializable implements RequestMatcher {
     }
 
     async matches(request: OngoingRequest) {
-        if(!request.headers || !request.headers.cookie) {
+        const rawCookieHeader: string | string[] | undefined = request.headers?.cookie;
+        if (!rawCookieHeader) {
             return false;
         }
 
-        const cookies = request.headers.cookie.split(';').map(cookie => {
+        const cookieHeader = Array.isArray(rawCookieHeader)
+            ? rawCookieHeader.join(';')
+            : rawCookieHeader;
+
+        const cookies = cookieHeader.split(';').map(cookie => {
             // Only the first '=' separates name & value, the value itself can contain more
             const [key, ...valueParts] = cookie.split('=');
 
