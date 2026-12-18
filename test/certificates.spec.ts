@@ -16,21 +16,47 @@ import { getCA, CA, generateCACertificate, generateSPKIFingerprint } from '../sr
 // We use public pkimet.al for local dev, CI uses a self-hosted version for reliability
 const LINTCERT_URL = `${process.env.PKIMETAL_BASE_URL ?? 'https://pkimet.al'}/lintcert`;
 
-const validateLintSiteCertResults = (cert: string, results: any[]) => {
+interface LintResult {
+    Severity?: string;
+    Finding?: string;
+    Code?: string;
+}
+
+const lintCert = (certPromise: Promise<string>, profile: string): Promise<LintResult[]> => {
+    const result = certPromise.then(async (cert) => {
+        const response = await fetch(LINTCERT_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+                'b64input': cert,
+                'format': 'json',
+                'severity': 'warning',
+                profile
+            })
+        });
+
+        expect(response.status).to.equal(200);
+        return await response.json() as LintResult[];
+    });
+    result.catch(() => {}); // Reported by the test that awaits it, if it runs
+    return result;
+};
+
+const validateLintSiteCertResults = (cert: string, results: LintResult[]) => {
     // We don't worry about warnings
-    const errors = results.filter((result: any) => result.Severity !== 'warning');
+    const errors = results.filter((result) => result.Severity !== 'warning');
     // We don't worry about OCSP/CRL/AIA issues, since we can't include a URL to fully
     // support these in any practical way. In future, these may be optional for short-lived
     // certs, so we could reduce our leaf cert lifetimes to avoid these issues.
-    const ignoredErrors = errors.filter((result: any) => {
+    const ignoredErrors = errors.filter((result) => {
         return result.Finding?.includes('OCSP') ||
             result.Finding?.toLowerCase().includes('crl') ||
             result.Finding?.includes('authorityInformationAccess') ||
             result.Code?.includes('authority_info_access')
     });
 
-    const failures = errors.filter((result: any) => !ignoredErrors.includes(result));
-    const warnings = results.filter((result: any) => !failures.includes(result));
+    const failures = errors.filter((result) => !ignoredErrors.includes(result));
+    const warnings = results.filter((result) => !failures.includes(result));
 
     if (warnings.length || failures.length) console.log('Cert:', cert);
     if (warnings.length) console.log('Cert warnings:', warnings);
@@ -443,114 +469,74 @@ nodeOnly(() => {
             expect(validityDays).to.be.at.most(47);
         });
 
-        it("should be able to generate a CA certificate that passes lintcert checks", async function () {
-            const caCertificate = await caCertificatePromise;
+        describe("lintcert checks", function () {
+            this.timeout(10_000); // Remote requests, and a root cert lint alone can take a second
 
-            const { cert } = caCertificate;
+            // Each lint is slow, so they all start up front and run in parallel:
+            let rootCaCert: Promise<string>;
+            let domainCert: Promise<string>;
+            let wildcardCert: Promise<string>;
+            let constrainedCaCert: Promise<string>;
+            let lints: Record<'rootCa' | 'domain' | 'wildcard' | 'constrainedCa', Promise<LintResult[]>>;
 
-            const response = await fetch(LINTCERT_URL, {
-                method: 'POST',
-                headers: { 'content-type': 'application/x-www-form-urlencoded' },
-                body: new URLSearchParams({
-                    'b64input': cert,
-                    'format': 'json',
-                    'severity': 'warning',
-                    'profile': 'tbr_root_tlsserver' // TLS Baseline root CA
-                })
+            before(() => {
+                rootCaCert = caCertificatePromise.then(({ cert }) => cert);
+
+                const ca = caCertificatePromise.then(({ key, cert }) =>
+                    getCA({ key, cert, keyLength: 2048 })
+                );
+                domainCert = ca.then(ca => ca.generateCertificate('httptoolkit.com')).then(({ cert }) => cert);
+                wildcardCert = ca.then(ca => ca.generateCertificate('under_score.httptoolkit.com')).then(({ cert }) => cert);
+
+                constrainedCaCert = generateCACertificate({
+                    subject: {
+                        commonName: 'Custom CA',
+                        serialNumber: '1234'
+                    },
+                    nameConstraints: {
+                        permitted: ['example.com']
+                    }
+                }).then(({ cert }) => cert);
+
+                lints = {
+                    rootCa: lintCert(rootCaCert, 'tbr_root_tlsserver'), // TLS Baseline root CA
+                    domain: lintCert(domainCert, 'tbr_leaf_tlsserver_dv'), // TLS Baseline domain-validated server
+                    wildcard: lintCert(wildcardCert, 'tbr_leaf_tlsserver_dv'),
+                    constrainedCa: lintCert(constrainedCaCert, 'tbr_root_tlsserver')
+                };
             });
 
-            expect(response.status).to.equal(200);
-            const results = await response.json();
-            validateLintSiteCertResults(cert, results);
-        });
-
-        it("should generate CA certs that can be used to create domain certs that pass lintcert checks", async function () {
-            this.timeout(5000); // Large cert + remote request can make this slow
-
-            const caCertificate = await caCertificatePromise;
-            const ca = await getCA({ key: caCertificate.key, cert: caCertificate.cert, keyLength: 2048 });
-
-            const { cert } = await ca.generateCertificate('httptoolkit.com');
-
-            const certData = new x509.X509Certificate(cert);
-            const altNameExtension = certData.getExtension('2.5.29.17') as x509.SubjectAlternativeNameExtension;
-            expect(altNameExtension.names.items.map(({ type, value }) => ({ type, value }))).to.deep.equal([
-                { type: 'dns', 'value': 'httptoolkit.com' },
-            ]);
-
-            const response = await fetch(LINTCERT_URL, {
-                method: 'POST',
-                headers: { 'content-type': 'application/x-www-form-urlencoded' },
-                body: new URLSearchParams({
-                    'b64input': cert,
-                    'format': 'json',
-                    'severity': 'warning',
-                    'profile': 'tbr_leaf_tlsserver_dv' // TLS Baseline domain-validated server
-                })
+            it("should be able to generate a CA certificate that passes lintcert checks", async () => {
+                validateLintSiteCertResults(await rootCaCert, await lints.rootCa);
             });
 
-            expect(response.status).to.equal(200);
-            const results = await response.json();
-            validateLintSiteCertResults(cert, results);
-        });
+            it("should generate CA certs that can be used to create domain certs that pass lintcert checks", async () => {
+                const cert = await domainCert;
 
-        it("should generate wildcard certs that pass lintcert checks for invalid subdomain names", async function () {
-            this.timeout(10_000); // Large cert + remote request can make this slow
+                const certData = new x509.X509Certificate(cert);
+                const altNameExtension = certData.getExtension('2.5.29.17') as x509.SubjectAlternativeNameExtension;
+                expect(altNameExtension.names.items.map(({ type, value }) => ({ type, value }))).to.deep.equal([
+                    { type: 'dns', 'value': 'httptoolkit.com' },
+                ]);
 
-            const caCertificate = await caCertificatePromise;
-            const ca = await getCA({ key: caCertificate.key, cert: caCertificate.cert, keyLength: 2048 });
-
-            const { cert } = await ca.generateCertificate('under_score.httptoolkit.com');
-
-            const certData = new x509.X509Certificate(cert);
-            const altNameExtension = certData.getExtension('2.5.29.17') as x509.SubjectAlternativeNameExtension;
-            expect(altNameExtension.names.items.map(({ type, value }) => ({ type, value }))).to.deep.equal([
-                { type: 'dns', 'value': '*.httptoolkit.com' },
-            ]);
-
-            const response = await fetch(LINTCERT_URL, {
-                method: 'POST',
-                headers: { 'content-type': 'application/x-www-form-urlencoded' },
-                body: new URLSearchParams({
-                    'b64input': cert,
-                    'format': 'json',
-                    'severity': 'warning',
-                    'profile': 'tbr_leaf_tlsserver_dv' // TLS Baseline domain-validated server
-                })
+                validateLintSiteCertResults(cert, await lints.domain);
             });
 
-            expect(response.status).to.equal(200);
-            const results = await response.json();
-            validateLintSiteCertResults(cert, results);
-        });
+            it("should generate wildcard certs that pass lintcert checks for invalid subdomain names", async () => {
+                const cert = await wildcardCert;
 
-        it("should generate a custom CA cert constrained to a domain that pass lintcert checks", async function() {
-            const caCertificate = await generateCACertificate({
-                subject: {
-                    commonName: 'Custom CA',
-                    serialNumber: '1234'
-                },
-                nameConstraints: {
-                    permitted: ['example.com']
-                }
+                const certData = new x509.X509Certificate(cert);
+                const altNameExtension = certData.getExtension('2.5.29.17') as x509.SubjectAlternativeNameExtension;
+                expect(altNameExtension.names.items.map(({ type, value }) => ({ type, value }))).to.deep.equal([
+                    { type: 'dns', 'value': '*.httptoolkit.com' },
+                ]);
+
+                validateLintSiteCertResults(cert, await lints.wildcard);
             });
 
-            const { cert } = caCertificate;
-
-            const response = await fetch(LINTCERT_URL, {
-                method: 'POST',
-                headers: { 'content-type': 'application/x-www-form-urlencoded' },
-                body: new URLSearchParams({
-                    'b64input': cert,
-                    'format': 'json',
-                    'severity': 'warning',
-                    'profile': 'tbr_root_tlsserver' // TLS Baseline root CA
-                })
+            it("should generate a custom CA cert constrained to a domain that pass lintcert checks", async () => {
+                validateLintSiteCertResults(await constrainedCaCert, await lints.constrainedCa);
             });
-
-            expect(response.status).to.equal(200);
-            const results = await response.json();
-            validateLintSiteCertResults(cert, results);
         });
 
     });
