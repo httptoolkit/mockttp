@@ -20,15 +20,19 @@ export const isIP = (ip: string) =>
 export function normalizeIP(ip: string): string;
 export function normalizeIP(ip: string | null | undefined): string | null | undefined;
 export function normalizeIP(ip: string | null | undefined): string | null | undefined {
-    return (ip && ip.startsWith('::ffff:'))
+    return (ip && ip.toLowerCase().startsWith('::ffff:'))
         ? ip.slice('::ffff:'.length)
         : ip;
 }
 
-export const isLocalhostAddress = (host: string | null | undefined) =>
-    !!host && ( // Null/undef are something else weird, but not localhost
-        host === 'localhost' || // Most common
-        host.endsWith('.localhost') ||
-        host === '::1' || // IPv6
-        normalizeIP(host)!.match(/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/) // 127.0.0.0/8 range
+export const isLocalhostAddress = (host: string | null | undefined) => {
+    if (!host) return false; // Null/undef are something else weird, but not localhost
+    // Hostnames are case-insensitive, and may carry a trailing root dot:
+    const normalizedHost = host.toLowerCase().replace(/\.$/, '');
+    return (
+        normalizedHost === 'localhost' || // Most common
+        normalizedHost.endsWith('.localhost') ||
+        normalizedHost === '::1' || // IPv6
+        /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(normalizeIP(normalizedHost)!) // 127.0.0.0/8 range
     );
+};
