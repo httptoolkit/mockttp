@@ -49,6 +49,19 @@ Mockttp exposes three setup functions: `getLocal`, `getRemote` and `getAdminServ
 
 #### Browser Setup
 
+By default, the admin server only listens on the localhost interface (127.0.0.1). Only local browsers will be able to access this, and the default CORS configuration allows requests only from pages on local origins: e.g. `localhost`, `127.0.0.1`, private network addresses, and reserved local names like `*.localhost` or `*.test`. Pages on public origins are rejected, as are `null` origins (e.g. sandboxed iframes). Clients that send no origin, such as Node, can always connect.
+
+To use the admin server from pages on other origins (e.g. on BrowserStack, a tunnel, or a staging site), allow them explicitly:
+
+* With the CLI, pass `--allow-origin <origin>`. The listed origins then become the only origins allowed, and requests with no origin (e.g. from Node) are rejected too.
+* With `getAdminServer()`, pass `corsOptions: { origin: [...] }`. This allows the listed origins in addition to local ones. Add `strict: true` to allow only the listed origins.
+
+In modern browsers you may also need to accept a Local Network Access permission prompt to allow this request.
+
+Alternatively, where the risk is acceptable, you can allow requests from all pages with `--allow-origin '*'` on the CLI, or `corsOptions: { origin: true }` with `getAdminServer()`. Be aware that this means any web page you open locally while the admin server is running could access it, which exposes significant functionality including reading local files (using `thenFromFile` rules).
+
+To accept connections on other network interfaces, pass a host when starting it: `adminServer.start({ port: 45454, host: '0.0.0.0' })`.
+
 1. Start an admin server process from outside the browser, by doing _one_ of the below:
     * Running `mockttp -c [test command]`, to start the admin server before your tests and automatically shut it down afterwards.
     * Or, if you're using a script to start your tests, you can start the admin server from node directly:

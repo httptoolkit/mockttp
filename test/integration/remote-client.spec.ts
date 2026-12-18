@@ -8,6 +8,7 @@ import request from 'request-promise-native';
 
 import WebSocket from 'isomorphic-ws';
 import type { WebSocket as Ws, Server as WsServer } from 'ws';
+import type { CorsOptions } from 'cors';
 
 import {
     getLocal,
@@ -824,141 +825,294 @@ nodeOnly(() => {
             });
         });
 
-        describe("with strict CORS configured", () => {
-            let server = getAdminServer({
-                corsOptions: {
-                    origin: 'https://example.com',
-                    strict: true
-                }
-            });
-
-            let client: Mockttp;
-
+        describe("with no CORS origins configured", () => {
+            const server = getAdminServer();
             before(() => server.start(TEST_ADMIN_SERVER_PORT));
             after(() => server.stop());
 
-            afterEach(() => client.stop());
-
-            it("rejects clients with no origin", async () => {
-                client = getRemote({ adminServerUrl: TEST_ADMIN_SERVER_URL });
-
-                await expect(client.start()).to.be.rejectedWith('403');
+            const adminRequest = (path: string, headers: { [key: string]: string }) => request.post({
+                url: `${TEST_ADMIN_SERVER_URL}${path}`,
+                headers,
+                json: { plugins: {} },
+                simple: false,
+                resolveWithFullResponse: true
             });
 
-            it("rejects clients with the wrong origin", async () => {
-                client = getRemote({
-                    adminServerUrl: TEST_ADMIN_SERVER_URL,
-                    client: {
+            it("rejects session control from origins that could be public web pages", async () => {
+                for (const origin of [
+                    'null',
+                    'https://example.com',
+                    'http://example.com:45454',
+                    'http://localhost.example.com',
+                    'http://8.8.8.8',
+                    'http://[2606:4700::1111]',
+                    'http://198.20.0.1',
+                    'http://[3fff:1000::1]',
+                    'not a url'
+                ]) {
+                    for (const path of ['/start', '/reset']) {
+                        const response = await adminRequest(path, { origin });
+                        expect(response.statusCode).to.equal(403, `${path} from ${origin}`);
+                    }
+                }
+
+                // Even if the page's hostname resolves to this server, e.g. via DNS rebinding:
+                const response = await adminRequest('/start', {
+                    origin: 'http://example.com:45454',
+                    host: 'example.com:45454'
+                });
+                expect(response.statusCode).to.equal(403);
+            });
+
+            it("rejects other admin requests & websockets from public origins", async () => {
+                const { body: { id } } = await adminRequest('/start', {});
+
+                const sessionResponse = await request.post({
+                    url: `${TEST_ADMIN_SERVER_URL}/session/${id}/stop`,
+                    headers: { origin: 'https://example.com' },
+                    simple: false,
+                    resolveWithFullResponse: true
+                });
+                expect(sessionResponse.statusCode).to.equal(403);
+
+                const ws = new WebSocket(`ws://localhost:${TEST_ADMIN_SERVER_PORT}/session/${id}/subscription`, {
+                    headers: { origin: 'https://example.com' }
+                } as any);
+                await expect(new Promise((resolve, reject) => {
+                    ws.addEventListener('open', resolve);
+                    ws.addEventListener('error', reject);
+                })).to.be.rejectedWith('socket hang up');
+
+                const localWs = new WebSocket(`ws://localhost:${TEST_ADMIN_SERVER_PORT}/session/${id}/subscription`, {
+                    headers: { origin: 'http://localhost:8080' }
+                } as any);
+                await new Promise((resolve, reject) => {
+                    localWs.addEventListener('open', resolve);
+                    localWs.addEventListener('error', reject);
+                });
+                localWs.close();
+
+                await adminRequest('/reset', {});
+            });
+
+            it("allows session control from origins that can't be public web pages", async () => {
+                for (const origin of [
+                    undefined,
+                    'http://localhost:8080',
+                    'http://localhost.',
+                    'http://127.0.0.1',
+                    'http://[::1]:3000',
+                    'http://[::ffff:127.0.0.1]',
+                    'http://10.1.2.3',
+                    'http://100.64.1.2',
+                    'http://172.16.1.2',
+                    'http://192.168.1.2',
+                    'http://[fd00::1]',
+                    'http://198.18.0.1',
+                    'http://[fec0::1]',
+                    'http://[2001:db8::1]',
+                    'http://[3fff::1]',
+                    'http://intranet',
+                    'https://app.localhost',
+                    'http://printer.local',
+                    'http://site.test',
+                    'http://service.internal',
+                    'http://router.home.arpa',
+                    'chrome-extension://abcdefghijklmnop'
+                ]) {
+                    const response = await adminRequest('/reset', origin ? { origin } : {});
+                    expect(response.statusCode).to.equal(200, `/reset from ${origin}`);
+                }
+
+                const response = await adminRequest('/start', { origin: 'http://localhost:8080' });
+                expect(response.statusCode).to.equal(200);
+                expect(response.body.id).to.be.a('string');
+                await adminRequest('/reset', {});
+            });
+        });
+
+        ([
+            [
+                'a list of CORS origins configured',
+                ['https://example.com'],
+                { 'https://example.com': 200, 'https://other.example.com': 403, 'http://localhost:8080': 200 }
+            ],
+            [
+                'CORS disabled',
+                false,
+                { 'https://example.com': 403, 'http://localhost:8080': 200 }
+            ],
+            [
+                'all CORS origins allowed',
+                true,
+                { 'https://example.com': 200, 'null': 200, 'http://localhost:8080': 200 }
+            ]
+        ] as Array<[string, CorsOptions['origin'], { [origin: string]: number }]>).forEach(([description, origin, expected]) => {
+            describe(`with ${description}`, () => {
+                const server = getAdminServer({ corsOptions: { origin } });
+                before(() => server.start(TEST_ADMIN_SERVER_PORT));
+                after(() => server.stop());
+
+                it("only allows public origins that CORS allows", async () => {
+                    for (const [requestOrigin, expectedStatus] of Object.entries(expected)) {
+                        const response = await request.post({
+                            url: `${TEST_ADMIN_SERVER_URL}/reset`,
+                            headers: { origin: requestOrigin },
+                            simple: false,
+                            resolveWithFullResponse: true
+                        });
+                        expect(response.statusCode).to.equal(expectedStatus, requestOrigin);
+                    }
+                });
+            });
+        });
+
+        ([
+            ['a string', 'https://example.com'],
+            ['an array', ['https://other.example', 'https://example.com']],
+            ['a function', (origin, callback) => origin === 'https://example.com'
+                ? callback(null, true)
+                : callback(new Error('Not allowed by CORS'))
+            ]
+        ] as Array<[string, CorsOptions['origin']]>).forEach(([description, origin]) => {
+            describe(`with strict CORS configured using ${description}`, () => {
+                let server = getAdminServer({
+                    corsOptions: {
+                        origin,
+                        strict: true
+                    }
+                });
+
+                let client: Mockttp;
+
+                before(() => server.start(TEST_ADMIN_SERVER_PORT));
+                after(() => server.stop());
+
+                afterEach(() => client.stop());
+
+                it("rejects clients with no origin", async () => {
+                    client = getRemote({ adminServerUrl: TEST_ADMIN_SERVER_URL });
+
+                    await expect(client.start()).to.be.rejectedWith('403');
+                });
+
+                it("rejects clients with the wrong origin", async () => {
+                    client = getRemote({
+                        adminServerUrl: TEST_ADMIN_SERVER_URL,
+                        client: {
+                            headers: {
+                                origin: 'https://twitter.com'
+                            }
+                        }
+                    });
+
+                    await expect(client.start()).to.be.rejectedWith('403');
+                });
+
+                it("rejects clients with the wrong origin protocol", async () => {
+                    client = getRemote({
+                        adminServerUrl: TEST_ADMIN_SERVER_URL,
+                        client: {
+                            headers: {
+                                origin: 'http://example.com'
+                            }
+                        }
+                    });
+
+                    await expect(client.start()).to.be.rejectedWith('403');
+                });
+
+                it("allows clients that specify the correct origin", async () => {
+                    client = getRemote({
+                        adminServerUrl: TEST_ADMIN_SERVER_URL,
+                        client: {
+                            headers: {
+                                origin: 'https://example.com'
+                            }
+                        }
+                    });
+
+                    await expect(client.start()).to.eventually.equal(undefined);
+                });
+
+                it("rejects subscriptions for clients that specify no origin", async () => {
+                    client = getRemote({
+                        adminServerUrl: TEST_ADMIN_SERVER_URL,
+                        client: {
+                            headers: {
+                                origin: 'https://example.com'
+                            }
+                        }
+                    });
+
+                    await client.start();
+
+                    // Manually send a subscription socket with no Origin (can't start an invalid client
+                    // and test, because the client fails to start given a bad origin)
+                    const id = getClientSessionId(client);
+                    const ws = new WebSocket(`ws://localhost:${TEST_ADMIN_SERVER_PORT}/session/${id}/subscription`);
+
+                    await expect(new Promise((resolve, reject) => {
+                        ws.addEventListener('open', resolve);
+                        ws.addEventListener('error', reject);
+                    })).to.eventually.be.rejectedWith("socket hang up");
+                });
+
+                it("rejects subscriptions for clients that specify the wrong origin", async () => {
+                    client = getRemote({
+                        adminServerUrl: TEST_ADMIN_SERVER_URL,
+                        client: {
+                            headers: {
+                                origin: 'https://example.com'
+                            }
+                        }
+                    });
+
+                    await client.start();
+
+                    // Manually send a subscription socket with the wrong Origin (can't start an invalid client
+                    // and test, because the client fails to start given a bad origin)
+                    const id = getClientSessionId(client);
+                    const ws = new WebSocket(`ws://localhost:${TEST_ADMIN_SERVER_PORT}/session/${id}/subscription`, {
                         headers: {
                             origin: 'https://twitter.com'
                         }
-                    }
+                    } as any);
+
+                    await expect(new Promise((resolve, reject) => {
+                        ws.addEventListener('open', resolve);
+                        ws.addEventListener('error', reject);
+                    })).to.eventually.be.rejectedWith("socket hang up");
                 });
 
-                await expect(client.start()).to.be.rejectedWith('403');
-            });
-
-            it("rejects clients with the wrong origin protocol", async () => {
-                client = getRemote({
-                    adminServerUrl: TEST_ADMIN_SERVER_URL,
-                    client: {
-                        headers: {
-                            origin: 'http://example.com'
+                it("allows subscriptions for clients that specify the correct origin", async () => {
+                    client = getRemote({
+                        adminServerUrl: TEST_ADMIN_SERVER_URL,
+                        client: {
+                            headers: {
+                                origin: 'https://example.com'
+                            }
                         }
-                    }
-                });
+                    });
 
-                await expect(client.start()).to.be.rejectedWith('403');
-            });
+                    await client.start();
 
-            it("allows clients that specify the correct origin", async () => {
-                client = getRemote({
-                    adminServerUrl: TEST_ADMIN_SERVER_URL,
-                    client: {
-                        headers: {
-                            origin: 'https://example.com'
-                        }
-                    }
-                });
-
-                await expect(client.start()).to.eventually.equal(undefined);
-            });
-
-            it("rejects subscriptions for clients that specify no origin", async () => {
-                client = getRemote({
-                    adminServerUrl: TEST_ADMIN_SERVER_URL,
-                    client: {
+                    // Manually send a subscription socket with the right Origin for consistency with above
+                    const id = getClientSessionId(client);
+                    const ws = new WebSocket(`ws://localhost:${TEST_ADMIN_SERVER_PORT}/session/${id}/subscription`, {
                         headers: {
                             origin: 'https://example.com'
                         }
-                    }
+                    } as any);
+
+                    await expect(new Promise((resolve, reject) => {
+                        ws.addEventListener('open', resolve);
+                        ws.addEventListener('error', reject);
+                    })).to.eventually.not.equal(undefined);
+
+                    // Check the standard on() subscriptions work OK too:
+                    await expect(client.on('response', () => {})).to.eventually.equal(undefined);
                 });
-
-                await client.start();
-
-                // Manually send a subscription socket with no Origin (can't start an invalid client
-                // and test, because the client fails to start given a bad origin)
-                const ws = new WebSocket(`ws://localhost:${TEST_ADMIN_SERVER_PORT}/session/${client.port}/subscription`);
-
-                await expect(new Promise((resolve, reject) => {
-                    ws.addEventListener('open', resolve);
-                    ws.addEventListener('error', reject);
-                })).to.eventually.be.rejectedWith("socket hang up");
-            });
-
-            it("rejects subscriptions for clients that specify the wrong origin", async () => {
-                client = getRemote({
-                    adminServerUrl: TEST_ADMIN_SERVER_URL,
-                    client: {
-                        headers: {
-                            origin: 'https://example.com'
-                        }
-                    }
-                });
-
-                await client.start();
-
-                // Manually send a subscription socket with the wrong Origin (can't start an invalid client
-                // and test, because the client fails to start given a bad origin)
-                const ws = new WebSocket(`ws://localhost:${TEST_ADMIN_SERVER_PORT}/session/${client.port}/subscription`, {
-                    headers: {
-                        origin: 'https://twitter.com'
-                    }
-                } as any);
-
-                await expect(new Promise((resolve, reject) => {
-                    ws.addEventListener('open', resolve);
-                    ws.addEventListener('error', reject);
-                })).to.eventually.be.rejectedWith("socket hang up");
-            });
-
-            it("allows subscriptions for clients that specify the correct origin", async () => {
-                client = getRemote({
-                    adminServerUrl: TEST_ADMIN_SERVER_URL,
-                    client: {
-                        headers: {
-                            origin: 'https://example.com'
-                        }
-                    }
-                });
-
-                await client.start();
-
-                // Manually send a subscription socket with the right Origin for consistency with above
-                const id = getClientSessionId(client);
-                const ws = new WebSocket(`ws://localhost:${TEST_ADMIN_SERVER_PORT}/session/${id}/subscription`, {
-                    headers: {
-                        origin: 'https://example.com'
-                    }
-                } as any);
-
-                await expect(new Promise((resolve, reject) => {
-                    ws.addEventListener('open', resolve);
-                    ws.addEventListener('error', reject);
-                })).to.eventually.not.equal(undefined);
-
-                // Check the standard on() subscriptions work OK too:
-                await expect(client.on('response', () => {})).to.eventually.equal(undefined);
             });
         });
 

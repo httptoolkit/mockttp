@@ -79,37 +79,60 @@ export interface AdminServerOptions<Plugins extends { [key: string]: AdminPlugin
     adminPlugins?: PluginConstructorMap<Plugins>
 }
 
-async function strictOriginMatch(
-    origin: string | undefined,
-    expectedOrigin: CorsOptions['origin']
-): Promise<boolean> {
+// Whether the CORS middleware allowed this request's origin:
+function hasAllowedOrigin(req: http.IncomingMessage, res: http.ServerResponse) {
+    const origin = req.headers.origin?.toLowerCase().trim();
     if (!origin) return false;
 
-    if (typeof expectedOrigin === 'string') {
-        return expectedOrigin === origin;
+    const allowed = res.getHeader('access-control-allow-origin')?.toString().toLowerCase().trim();
+    return allowed === '*' || origin === allowed;
+}
+
+// The loopback & local address spaces from https://wicg.github.io/local-network-access/, which
+// browsers use to block requests from public pages. IPv4-mapped IPv6 addresses are also covered.
+const NON_PUBLIC_ADDRESSES = new net.BlockList();
+NON_PUBLIC_ADDRESSES.addSubnet('0.0.0.0', 8, 'ipv4');
+NON_PUBLIC_ADDRESSES.addSubnet('10.0.0.0', 8, 'ipv4');
+NON_PUBLIC_ADDRESSES.addSubnet('100.64.0.0', 10, 'ipv4');
+NON_PUBLIC_ADDRESSES.addSubnet('127.0.0.0', 8, 'ipv4');
+NON_PUBLIC_ADDRESSES.addSubnet('169.254.0.0', 16, 'ipv4');
+NON_PUBLIC_ADDRESSES.addSubnet('172.16.0.0', 12, 'ipv4');
+NON_PUBLIC_ADDRESSES.addSubnet('192.168.0.0', 16, 'ipv4');
+NON_PUBLIC_ADDRESSES.addSubnet('198.18.0.0', 15, 'ipv4');
+NON_PUBLIC_ADDRESSES.addAddress('::', 'ipv6');
+NON_PUBLIC_ADDRESSES.addAddress('::1', 'ipv6');
+NON_PUBLIC_ADDRESSES.addSubnet('2001:db8::', 32, 'ipv6');
+NON_PUBLIC_ADDRESSES.addSubnet('3fff::', 20, 'ipv6');
+NON_PUBLIC_ADDRESSES.addSubnet('fc00::', 7, 'ipv6');
+NON_PUBLIC_ADDRESSES.addSubnet('fe80::', 10, 'ipv6');
+NON_PUBLIC_ADDRESSES.addSubnet('fec0::', 10, 'ipv6');
+
+// Names that can never be registered publicly, so pages there are local or private:
+const NON_PUBLIC_NAME_SUFFIXES = ['localhost', 'local', 'test', 'internal', 'home.arpa'];
+
+const isPublicHostname = (hostname: string) => {
+    hostname = hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    const ipVersion = net.isIP(hostname);
+    if (ipVersion) return !NON_PUBLIC_ADDRESSES.check(hostname, ipVersion === 4 ? 'ipv4' : 'ipv6');
+
+    return hostname.includes('.') && !NON_PUBLIC_NAME_SUFFIXES.some((suffix) =>
+        hostname === suffix || hostname.endsWith(`.${suffix}`)
+    );
+};
+
+// We block public web origin access to this API by default:
+function isPublicWebOrigin(origin: string | undefined) {
+    if (origin === undefined) return false;
+
+    let originUrl: URL;
+    try {
+        originUrl = new URL(origin);
+    } catch {
+        return true; // Includes 'null', used by sandboxed pages, data: URLs, etc
     }
 
-    if (expectedOrigin instanceof RegExp) {
-        return !!origin.match(expectedOrigin);
-    }
-
-    if (_.isArray(expectedOrigin)) {
-        return _.some(expectedOrigin, (exp) =>
-            strictOriginMatch(origin, exp)
-        );
-    }
-
-    if (_.isFunction(expectedOrigin)) {
-        return new Promise<boolean>((resolve, reject) => {
-            expectedOrigin(origin, (error, result) => {
-                if (error) reject(error);
-                else resolve(strictOriginMatch(origin, result));
-            });
-        });
-    }
-
-    // We don't allow boolean or undefined matches
-    return false;
+    return (originUrl.protocol === 'http:' || originUrl.protocol === 'https:') &&
+        isPublicHostname(originUrl.hostname);
 }
 
 type JsonRequest = http.IncomingMessage & { body?: unknown };
@@ -133,7 +156,9 @@ const catchErrors = (handler: (...args: Parameters<RequestHandler>) => Promise<v
 export class AdminServer<Plugins extends { [key: string]: AdminPlugin<any, any> }> {
 
     private debug: boolean;
-    private requiredOrigin: CorsOptions['origin'] | false;
+    private corsMiddleware: connect.NextHandleFunction;
+    private strictOrigin: boolean;
+    private hasConfiguredOrigin: boolean;
     private webSocketKeepAlive: number | undefined;
     private ruleParams: RuleParameters;
 
@@ -175,29 +200,18 @@ export class AdminServer<Plugins extends { [key: string]: AdminPlugin<any, any> 
             });
         }
 
-        this.app.use(cors(options.corsOptions) as connect.HandleFunction);
+        this.corsMiddleware = cors(options.corsOptions);
+        const configuredOrigin = options.corsOptions?.origin;
+        this.hasConfiguredOrigin = configuredOrigin !== undefined;
+        this.strictOrigin = !!options.corsOptions?.strict &&
+            this.hasConfiguredOrigin &&
+            typeof configuredOrigin !== 'boolean';
 
-        // If you use strict CORS, and set a specific origin, we'll enforce it:
-        this.requiredOrigin = !!options.corsOptions &&
-            !!options.corsOptions.strict &&
-            !!options.corsOptions.origin &&
-            typeof options.corsOptions.origin !== 'boolean' &&
-            options.corsOptions.origin;
-
-        if (this.requiredOrigin) {
-            // Reject requests without a valid CORS origin. The upstream cors middleware
-            // sets access-control-allow-origin for allowed origins, so we just check that.
-            this.app.use((req, res, next) => {
-                const origin = req.headers.origin?.toLowerCase().trim();
-                if (!origin) { res.statusCode = 403; res.end(); return; }
-
-                const allowed = res.getHeader('access-control-allow-origin')?.toString().toLowerCase().trim();
-                if (allowed === '*' || origin === allowed) return next();
-
-                res.statusCode = 403;
-                res.end();
-            });
-        }
+        this.app.use(catchErrors(async (req, res, next) => {
+            if (await this.isOriginAllowed(req, res)) return next();
+            res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+            res.end(this.logOriginRejection(req.headers.origin));
+        }));
 
         const parseJsonBody = jsonParser({ payloadLimit: 50 * 1024 * 1024 });
         this.app.use((req, res, next) => {
@@ -357,9 +371,13 @@ export class AdminServer<Plugins extends { [key: string]: AdminPlugin<any, any> 
             this.server.listen(listenOptions, resolve);
 
             this.server.on('upgrade', async (req, socket, head) => {
-                const reqOrigin = req.headers['origin'] as string | undefined;
-                if (this.requiredOrigin && !await strictOriginMatch(reqOrigin, this.requiredOrigin)) {
-                    console.warn(`Websocket request from invalid origin: ${req.headers['origin']}`);
+                // Nothing else handles socket errors until the upgrade is handled:
+                socket.on('error', () => socket.destroy());
+
+                // Upgrades skip the middleware, so we run the same checks against a placeholder
+                // response. WebSockets are always GET, and other methods could be CORS preflights.
+                if (req.method !== 'GET' || !await this.isOriginAllowed(req, new http.ServerResponse(req))) {
+                    this.logOriginRejection(req.headers.origin);
                     socket.destroy();
                     return;
                 }
@@ -389,6 +407,31 @@ export class AdminServer<Plugins extends { [key: string]: AdminPlugin<any, any> 
                 }
             });
         });
+    }
+
+    // Is this request allowed, based on its origin? If strict mode is allowed, we only allow exact
+    // matches (so origin must specified in the request). Otherwise, we allow either actual matches
+    // or other cases as long as we know they're not from the public web.
+    private async isOriginAllowed(req: http.IncomingMessage, res: http.ServerResponse) {
+        let corsError: unknown;
+        try {
+            corsError = await new Promise((resolve) => this.corsMiddleware(req, res, resolve));
+        } catch (e) {
+            console.warn('CORS origin check failed:', e);
+            return false;
+        }
+
+        if (corsError) return false;
+        if (this.strictOrigin) return hasAllowedOrigin(req, res);
+        return !isPublicWebOrigin(req.headers.origin) ||
+            (this.hasConfiguredOrigin && hasAllowedOrigin(req, res));
+    }
+
+    private logOriginRejection(origin: string | undefined) {
+        const message = `Mockttp admin request from origin ${origin} blocked. To allow it, add it to ` +
+            'corsOptions.origin on the admin server, or use --allow-origin with the mockttp CLI.';
+        if (this.debug) console.warn(message);
+        return message;
     }
 
     private async startSessionManagementAPI(sessionId: string, plugins: Plugins): Promise<void> {
