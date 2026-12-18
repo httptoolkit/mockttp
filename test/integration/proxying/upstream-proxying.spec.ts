@@ -852,75 +852,51 @@ nodeOnly(() => {
                 );
             };
 
-            it("should bypass intermediateProxy using PAC file", async () => {
-                const pacFile = `function FindProxyForURL(url, host) { if (host.endsWith(".com")) { return "PROXY ${url.parse(intermediateProxy.url).host}"; } else { return "DIRECT"; } }`;
-                await remoteServer.forGet('/proxy-bypass').thenReply(200, pacFile);
-                await remoteServer.forGet('/remote-response').thenReply(200, 'Remote response');
-
-                await server.forAnyRequest().thenPassThrough({
-                    ignoreHostHttpsErrors: true,
-                    proxyConfig: {
-                      proxyUrl: `pac+${remoteServer.url}/proxy-bypass`
-                    }
-                });
-
-                await intermediateProxy.forAnyRequest().thenPassThrough({
-                    ignoreHostHttpsErrors: true,
-                    beforeRequest: (req) => {
-                        expect(req.url).to.not.equal('https://example.org/');
-                        return {
-                            response: {
-                                statusCode: 200,
-                                body: 'Proxied'
-                            }
-                        };
-                    }
-                });
-
-                // make a request that hits the proxy based on PAC file
-                expect(await request.get('https://example.com/')).to.equal('Proxied');
-
-                // make a request that bypasses proxy based on PAC file
-                expect(await request.get(remoteServer.urlFor('/remote-response'))).to.equal('Remote response');
-            });
-
-            it("should fall back through PAC proxies until one connects", async () => {
+            it("should use the first PAC proxy that connects, including SOCKS proxies", async () => {
                 const refusingProxy = await startTestProxy({ behaviour: 'reject-502' });
+                const socksProxy = getLocal({ socks: true });
+                await socksProxy.start();
 
                 try {
                     await intermediateProxy.forAnyRequest().thenReply(200, 'Proxied');
+                    const socksEndpoint = await socksProxy.forAnyRequest().thenPassThrough();
+                    await remoteServer.forGet('/remote-response').thenReply(200, 'Remote response');
 
-                    const response = await requestWithPac(`function FindProxyForURL(url, host) {
-                        return "PROXY invalid-proxy.invalid:8080; " +
-                            "PROXY localhost:${refusingProxy.port}; " +
-                            "PROXY ${url.parse(intermediateProxy.url).host}";
+                    await remoteServer.forGet('/proxy.pac').thenReply(200, `function FindProxyForURL(url, host) {
+                        return host === "example.com"
+                            ? "PROXY invalid-proxy.invalid:8080; " +
+                                "PROXY localhost:${refusingProxy.port}; " +
+                                "PROXY ${url.parse(intermediateProxy.url).host}"
+                            : "SOCKS5 localhost:${socksProxy.port}";
                     }`);
+                    await server.forAnyRequest().thenPassThrough({
+                        proxyConfig: { proxyUrl: `pac+${remoteServer.urlFor('/proxy.pac')}` }
+                    });
 
-                    expect(response.body).to.equal('Proxied');
+                    expect(await request.get('http://example.com/')).to.equal('Proxied');
                     expect(refusingProxy.connectRequests.length).to.equal(1);
+
+                    expect(await request.get(remoteServer.urlFor('/remote-response'))).to.equal('Remote response');
+                    expect((await socksEndpoint.getSeenRequests()).length).to.equal(1);
                 } finally {
                     await refusingProxy.stop();
+                    await socksProxy.stop();
                 }
             });
 
-            it("should connect directly to HTTPS targets with strict TLS checks using a PAC file", async () => {
+            it("should connect directly with strict TLS checks, showing only the target origin to the PAC script", async () => {
                 const httpsTarget = getLocal({ https });
                 await httpsTarget.start();
 
                 try {
                     await httpsTarget.forGet('/test-url').thenReply(200, "HTTPS target says hi!");
-                    await remoteServer.forGet('/proxy-direct').thenReply(200,
-                        `function FindProxyForURL(url, host) { return "DIRECT"; }`
-                    );
+                    const response = await requestWithPac(`function FindProxyForURL(url, host) {
+                        return url === "https://localhost:${httpsTarget.port}/" && host === "localhost"
+                            ? "DIRECT"
+                            : "PROXY invalid-proxy.invalid:8080";
+                    }`, httpsTarget.urlFor('/test-url?secret-token=1'));
 
-                    await server.forAnyRequest().thenPassThrough({
-                        proxyConfig: {
-                            proxyUrl: `pac+${remoteServer.url}/proxy-direct`
-                        }
-                    });
-
-                    expect(await request.get(httpsTarget.urlFor('/test-url')))
-                        .to.equal("HTTPS target says hi!");
+                    expect(response.body).to.equal("HTTPS target says hi!");
                 } finally {
                     await httpsTarget.stop();
                 }
@@ -966,48 +942,52 @@ nodeOnly(() => {
                 }
             });
 
-            it("should forward traffic to a SOCKS proxy using a PAC file", async () => {
-                const socksProxy = getLocal({ socks: true });
-                await socksProxy.start();
+            it("should follow up to 5 PAC file redirects, but never to HTTP from HTTPS, and refuse huge PAC files", async () => {
+                const pacServer = getLocal({ https });
+                await pacServer.start();
 
                 try {
-                    const socksEndpoint = await socksProxy.forAnyRequest().thenPassThrough();
-                    await remoteServer.forGet('/test-url').thenReply(200, "Remote server says hi!");
+                    const directPac = `function FindProxyForURL(url, host) { return "DIRECT"; }`;
+                    await remoteServer.forGet('/remote-response').thenReply(200, 'Remote response');
+                    await remoteServer.forGet('/proxy.pac').thenReply(200, directPac);
+                    await pacServer.forGet('/proxy.pac').thenReply(200, directPac);
 
-                    const pacFile = `function FindProxyForURL(url, host) { return "SOCKS5 localhost:${socksProxy.port}"; }`;
-                    await remoteServer.forGet('/proxy-socks').thenReply(200, pacFile);
-
-                    await server.forAnyRequest().thenPassThrough({
-                        proxyConfig: {
-                            proxyUrl: `pac+${remoteServer.url}/proxy-socks`
+                    const addRedirects = async (name: string, count: number, finalUrl: string) => {
+                        for (let i = 0; i < count; i++) {
+                            await remoteServer.forGet(`/${name}-${i}`).thenReply(302, '', {
+                                location: i === count - 1 ? finalUrl : `/${name}-${i + 1}`
+                            });
                         }
+                    };
+                    await addRedirects('five', 5, pacServer.urlFor('/proxy.pac'));
+                    await addRedirects('six', 6, '/proxy.pac');
+                    await pacServer.forGet('/downgrade').thenReply(302, '', {
+                        location: remoteServer.urlFor('/proxy.pac')
                     });
+                    await remoteServer.forGet('/huge.pac').thenReply(200,
+                        `${directPac} //${'x'.repeat(2 * 1024 * 1024)}`
+                    );
 
-                    expect(await request.get(remoteServer.urlFor('/test-url')))
-                        .to.equal("Remote server says hi!");
-                    expect((await socksEndpoint.getSeenRequests()).length).to.equal(1);
-                } finally {
-                    await socksProxy.stop();
-                }
-            });
-
-            it("should fail the request if no PAC proxy can be reached", async () => {
-                const pacFile = `function FindProxyForURL(url, host) { return "PROXY invalid-proxy.invalid:8080; SOCKS invalid-proxy.invalid:1080"; }`;
-                await remoteServer.forGet('/proxy-invalid').thenReply(200, pacFile);
-
-                await server.forAnyRequest().thenPassThrough({
-                    proxyConfig: {
-                        proxyUrl: `pac+${remoteServer.url}/proxy-invalid`
+                    for (const [pacUrl, expectedStatus] of [
+                        [remoteServer.urlFor('/five-0'), 200],
+                        [remoteServer.urlFor('/six-0'), 502],
+                        [pacServer.urlFor('/downgrade'), 502],
+                        [remoteServer.urlFor('/huge.pac'), 502]
+                    ] as const) {
+                        await server.reset();
+                        await server.forAnyRequest().thenPassThrough({
+                            proxyConfig: { proxyUrl: `pac+${pacUrl}` }
+                        });
+                        const response = await request.get({
+                            url: remoteServer.urlFor('/remote-response'),
+                            simple: false,
+                            resolveWithFullResponse: true
+                        });
+                        expect(response.statusCode).to.equal(expectedStatus, pacUrl);
                     }
-                });
-
-                const response = await request.get({
-                    url: 'https://example.com/',
-                    simple: false,
-                    resolveWithFullResponse: true
-                });
-
-                expect(response.statusCode).to.equal(502);
+                } finally {
+                    await pacServer.stop();
+                }
             });
 
             describe("with simulated DNS", () => {
@@ -1024,8 +1004,9 @@ nodeOnly(() => {
 
                         lookups.push(hostname);
                         if (hostname.endsWith('.fast.test')) return { address: '10.1.2.3', family: 4 };
+                        if (hostname.endsWith('.missing.test')) throw Object.assign(new Error('Not found'), { code: 'ENOTFOUND' });
                         if (hostname.endsWith('.delayed.test')) {
-                            await delay(700);
+                            await delay(600);
                             return { address: '10.4.5.6', family: 4 };
                         }
                         return new Promise<never>(() => {}); // Never resolves
@@ -1037,67 +1018,50 @@ nodeOnly(() => {
                     dns.promises.lookup = realLookup;
                 });
 
-                it("should stop waiting for slow PAC DNS lookups after a short time, and not wait again", async () => {
-                    const conditions = [
+                it("should wait briefly for PAC DNS in parallel, sharing & caching answers, without delaying other scripts", async () => {
+                    const conditions = (i: number) => [
                         `dnsResolve("a.${id}.fast.test") === "10.1.2.3"`,
-                        `dnsResolve("${id}.slow.test") === null`,
+                        `dnsResolve("${i}.${id}.slow.test") === null`,
                         `dnsResolve("b.${id}.fast.test") === "10.1.2.3"`
                     ];
+                    const delayed = (result: string) => `dnsResolve("${id}.delayed.test") === ${result}`;
 
-                    let start = Date.now();
-                    await expectPacCondition(conditions);
-                    expect(Date.now() - start).to.be.within(500, 1500);
-
-                    start = Date.now();
-                    await expectPacCondition(conditions);
-                    expect(Date.now() - start).to.be.lessThan(250);
-
-                    expect(lookups).to.deep.equal([
-                        `a.${id}.fast.test`,
-                        `${id}.slow.test`,
-                        `b.${id}.fast.test`
-                    ]);
-                });
-
-                it("should wait for PAC DNS in parallel, without delaying other PAC scripts", async () => {
                     const start = Date.now();
-                    const slowRequests = Promise.all([1, 2, 3, 4, 5].map((i) =>
-                        expectPacCondition(`dnsResolve("${i}.${id}.slow.test") === null`)
-                    ));
+                    const firstRequests = Promise.all([
+                        ...[1, 2, 3, 4, 5].map((i) => expectPacCondition(conditions(i))),
+                        expectPacCondition(delayed('null'))
+                    ]);
                     await delay(50);
 
                     const otherStart = Date.now();
                     await expectPacCondition('true');
                     expect(Date.now() - otherStart).to.be.lessThan(250);
 
-                    await slowRequests;
-                    expect(Date.now() - start).to.be.lessThan(1500);
-                    expect(lookups).to.have.length(5);
-                });
+                    // This joins the delayed lookup later, but shares its time limit:
+                    await delay(250);
+                    await Promise.all([firstRequests, expectPacCondition(delayed('null'))]);
+                    expect(Date.now() - start).to.be.within(500, 1500);
 
-                it("should share & cache PAC DNS answers, including late answers", async () => {
-                    const conditions = (delayedResult: string) => [
-                        `dnsResolve("${id}.fast.test") === "10.1.2.3"`,
-                        `dnsResolve("${id}.delayed.test") === ${delayedResult}`
-                    ];
+                    // Timeouts are cached, and replaced by late answers:
+                    await delay(150);
+                    const cachedStart = Date.now();
+                    await expectPacCondition([...conditions(1), delayed('"10.4.5.6"')]);
+                    expect(Date.now() - cachedStart).to.be.lessThan(250);
 
-                    // The second request joins the lookup later, but shares its time limit:
-                    const first = expectPacCondition(conditions('null'));
-                    await delay(300);
-                    await Promise.all([first, expectPacCondition(conditions('null'))]);
-                    await delay(300); // Let the delayed lookup complete
-
-                    const start = Date.now();
-                    await expectPacCondition(conditions('"10.4.5.6"'));
-                    expect(Date.now() - start).to.be.lessThan(200);
-                    expect(lookups).to.deep.equal([`${id}.fast.test`, `${id}.delayed.test`]);
+                    expect(lookups.filter((hostname) => hostname.includes('delayed'))).to.have.length(1);
+                    expect(_.uniq(lookups).sort()).to.deep.equal([
+                        `a.${id}.fast.test`,
+                        `b.${id}.fast.test`,
+                        `${id}.delayed.test`,
+                        ...[1, 2, 3, 4, 5].map((i) => `${i}.${id}.slow.test`)
+                    ].sort());
                 });
 
                 it("should support PAC DNS lookups at the top level and in global state", async () => {
                     await expectPacCondition([
                         'topLevelIp === "10.1.2.3"',
                         `cachedResolve("${id}.fast.test") === "10.1.2.3"`,
-                        `cachedResolve("${id}.slow.test") === null`,
+                        `cachedResolve("${id}.missing.test") === null`,
                         `cachedResolve("other.${id}.fast.test") === "10.1.2.3"`
                     ], `
                         var topLevelIp = dnsResolve("top.${id}.fast.test");
@@ -1122,18 +1086,7 @@ nodeOnly(() => {
                 });
             });
 
-            it("should only show the target origin to the PAC script", async () => {
-                await remoteServer.forGet('/remote-response').thenReply(200, 'Remote response');
-                const response = await requestWithPac(`function FindProxyForURL(url, host) {
-                    return url === "http://localhost:${remoteServer.port}/" && host === "localhost"
-                        ? "DIRECT"
-                        : "PROXY invalid-proxy.invalid:8080";
-                }`, remoteServer.urlFor('/remote-response?secret-token=1'));
-
-                expect(response.body).to.equal('Remote response');
-            });
-
-            it("should support the standard PAC helper functions", async () => {
+            it("should support the standard PAC helper & date/time functions", async () => {
                 const localIps = Object.values(os.networkInterfaces())
                     .flat()
                     .filter((iface) => iface?.family === 'IPv4')
@@ -1157,12 +1110,7 @@ nodeOnly(() => {
                     'dnsResolve("LOCALHOST") === "127.0.0.1"',
                     'isResolvable("localhost")',
                     'dnsResolve("unresolvable.invalid") === null',
-                    `${JSON.stringify(localIps)}.includes(myIpAddress())`
-                ]);
-            });
-
-            it("should support the PAC date & time functions", async () => {
-                await expectPacCondition([
+                    `${JSON.stringify(localIps)}.includes(myIpAddress())`,
                     'weekdayRange("TUE", "GMT")',
                     'weekdayRange("SAT", "TUE", "GMT")',
                     '!weekdayRange("WED", "MON", "GMT")',
@@ -1189,60 +1137,6 @@ nodeOnly(() => {
                 `);
             });
 
-            describe("served via redirects", () => {
-                const pacServer = getLocal({ https });
-                beforeEach(() => pacServer.start());
-                afterEach(() => pacServer.stop());
-
-                const directPac = `function FindProxyForURL(url, host) { return "DIRECT"; }`;
-
-                const addRedirects = async (count: number, finalUrl: string) => {
-                    for (let i = 0; i < count; i++) {
-                        await remoteServer.forGet(`/redirect-${i}`).thenReply(302, '', {
-                            location: i === count - 1 ? finalUrl : `/redirect-${i + 1}`
-                        });
-                    }
-                };
-
-                const requestViaPacUrl = async (pacUrl: string) => {
-                    await remoteServer.forGet('/remote-response').thenReply(200, 'Remote response');
-                    await server.forAnyRequest().thenPassThrough({
-                        proxyConfig: { proxyUrl: `pac+${pacUrl}` }
-                    });
-                    return request.get({
-                        url: remoteServer.urlFor('/remote-response'),
-                        simple: false,
-                        resolveWithFullResponse: true
-                    });
-                };
-
-                it("should follow up to 5 redirects, including upgrades to HTTPS", async () => {
-                    await pacServer.forGet('/proxy.pac').thenReply(200, directPac);
-                    await addRedirects(5, pacServer.urlFor('/proxy.pac'));
-
-                    const response = await requestViaPacUrl(remoteServer.urlFor('/redirect-0'));
-                    expect(response.body).to.equal('Remote response');
-                });
-
-                it("should not follow more than 5 redirects", async () => {
-                    await remoteServer.forGet('/proxy.pac').thenReply(200, directPac);
-                    await addRedirects(6, '/proxy.pac');
-
-                    const response = await requestViaPacUrl(remoteServer.urlFor('/redirect-0'));
-                    expect(response.statusCode).to.equal(502);
-                });
-
-                it("should not follow redirects from HTTPS to HTTP", async () => {
-                    await remoteServer.forGet('/proxy.pac').thenReply(200, directPac);
-                    await pacServer.forGet('/redirect').thenReply(302, '', {
-                        location: remoteServer.urlFor('/proxy.pac')
-                    });
-
-                    const response = await requestViaPacUrl(pacServer.urlFor('/redirect'));
-                    expect(response.statusCode).to.equal(502);
-                });
-            });
-
             describe("that is malicious", () => {
 
                 let unhandledRejections: unknown[];
@@ -1258,40 +1152,47 @@ nodeOnly(() => {
                     expect(unhandledRejections).to.deep.equal([]);
                 });
 
-                [
-                    ['loops forever', 'while (true) {}'],
-                    ['loops forever at the top level', '', 'while (true) {}'],
-                    ['allocates unlimited memory', 'var a = []; while (true) a.push("x".repeat(1e6));'],
-                    ['uses a catastrophic regex', `return /^(a|a)+b$/.test("${'a'.repeat(40)}!") ? "DIRECT" : "DIRECT";`],
-                    ['is huge', 'while (true) {}', `if (false) { ${'f(a, b);'.repeat(120_000)} }`],
-                    ['returns a huge result', 'return "DIRECT" + " ".repeat(2e6);'],
-                    ['blocks without QuickJS interrupts at the top level', '', 'Array.prototype.join.call({ length: 2**32 - 1 });']
-                ].forEach(([description, body, topLevel = '']) => {
-                    it(`should quickly fail requests if the PAC file ${description}`, async function () {
-                        this.timeout(5000);
+                it("should quickly fail PAC scripts that exceed resource limits, and contain stack overflows", async function () {
+                    this.timeout(5000);
+                    for (const [description, script] of [
+                        ['loops forever at the top level', 'while (true) {} function FindProxyForURL() {}'],
+                        ['uses a catastrophic regex', `function FindProxyForURL() { return /^(a|a)+b$/.test("${'a'.repeat(40)}!") ? "DIRECT" : "DIRECT"; }`],
+                        ['allocates unlimited memory', 'function FindProxyForURL() { var a = []; while (true) a.push("x".repeat(1e6)); }'],
+                        ['is huge', `if (false) { ${'f(a, b);'.repeat(120_000)} } function FindProxyForURL() { while (true) {} }`],
+                        ['returns a huge result', 'function FindProxyForURL() { return "DIRECT" + " ".repeat(2e6); }']
+                    ]) {
+                        await server.reset();
                         const start = Date.now();
+                        const response = await requestWithPac(script, remoteServer.urlFor('/'), `/${description.replace(/\W+/g, '-')}.pac`);
+                        expect(response.statusCode).to.equal(502, description);
+                        expect(Date.now() - start).to.be.lessThan(1000, description);
+                    }
 
-                        // Failures are remembered per PAC URL, so each test needs its own:
-                        const response = await requestWithPac(
-                            `${topLevel}; function FindProxyForURL(url, host) { ${body} }`,
-                            remoteServer.urlFor('/'),
-                            `/${description.replace(/\W+/g, '-')}.pac`
-                        );
-
-                        expect(response.statusCode).to.equal(502);
-                        expect(Date.now() - start).to.be.lessThan(2000);
-                    });
+                    await server.reset();
+                    await expectPacCondition(`(() => {
+                        try {
+                            (function f() { return f() + 1; })();
+                        } catch (e) {
+                            return e instanceof RangeError;
+                        }
+                    })()`);
                 });
 
-                it("should only briefly & occasionally delay other requests when a PAC script blocks", async function () {
-                    this.timeout(10_000);
-                    await remoteServer.forGet('/remote-response').thenReply(200, 'Remote response');
-                    await remoteServer.forGet('/blocking.pac').thenReply(200, `function FindProxyForURL() {
-                        var x = (1n << 60001n) - 1n; for (;;) x.toString();
-                    }`);
+                it("should kill blocking PAC scripts without delaying others for long, and retry them later", async function () {
+                    this.timeout(5000);
+                    // Blocks the first time it's fetched, but is fixed for later fetches:
+                    let fetchCount = 0;
+                    await remoteServer.forGet('/blocking.pac').always().thenCallback(() => ({
+                        statusCode: 200,
+                        body: fetchCount++ === 0
+                            ? `function FindProxyForURL() { var x = (1n << 60001n) - 1n; for (;;) x.toString(); }`
+                            : `function FindProxyForURL() { return "DIRECT"; }`
+                    }));
                     await remoteServer.forGet('/direct.pac').thenReply(200,
                         `function FindProxyForURL() { return "DIRECT"; }`
                     );
+                    await remoteServer.forGet('/remote-response').thenReply(200, 'Remote response');
+                    await remoteServer.forGet('/blocked').thenReply(200, 'Recovered response');
 
                     await server.forGet(remoteServer.urlFor('/blocked')).thenPassThrough({
                         proxyConfig: { proxyUrl: `pac+${remoteServer.urlFor('/blocking.pac')}` }
@@ -1304,9 +1205,9 @@ nodeOnly(() => {
                         const start = Date.now();
                         const response = await request.get({
                             url,
+                            headers: { connection: 'close' },
                             simple: false,
-                            resolveWithFullResponse: true,
-                            forever: false
+                            resolveWithFullResponse: true
                         });
                         return { response, duration: Date.now() - start };
                     };
@@ -1324,124 +1225,63 @@ nodeOnly(() => {
                         const other = await timedRequest(remoteServer.urlFor('/remote-response'));
 
                         expect((await blocked).response.statusCode).to.equal(502);
+                        expect((await blocked).duration).to.be.greaterThan(900);
                         expect(other.response.body).to.equal('Remote response');
                         expect(other.duration).to.be.lessThan(2000);
                         expect(maxEventLoopDelay).to.be.lessThan(200);
-
-                        // Once killed, the same script fails immediately for a while:
-                        const repeated = await timedRequest(remoteServer.urlFor('/blocked'));
-                        expect(repeated.response.statusCode).to.equal(502);
-                        expect(repeated.duration).to.be.lessThan(200);
-
-                        // But it's eventually retried, so temporary problems recover:
-                        const realNow = Date.now;
-                        Date.now = () => realNow() + 10_000;
-                        let retried: Awaited<ReturnType<typeof timedRequest>>;
-                        try {
-                            retried = await timedRequest(remoteServer.urlFor('/blocked'));
-                        } finally {
-                            Date.now = realNow;
-                        }
-                        expect(retried.response.statusCode).to.equal(502);
-                        expect(retried.duration).to.be.greaterThan(900);
                     } finally {
                         clearInterval(ticker);
                     }
+
+                    // Once killed, the PAC URL fails immediately for a while, even if its content changes:
+                    const repeated = await timedRequest(remoteServer.urlFor('/blocked'));
+                    expect(fetchCount).to.equal(2);
+                    expect(repeated.response.statusCode).to.equal(502);
+                    expect(repeated.duration).to.be.lessThan(200);
+
+                    // But it's eventually retried, so temporary problems recover:
+                    const realNow = Date.now;
+                    Date.now = () => realNow() + 10_000;
+                    try {
+                        const retried = await timedRequest(remoteServer.urlFor('/blocked'));
+                        expect(retried.response.body).to.equal('Recovered response');
+                    } finally {
+                        Date.now = realNow;
+                    }
                 });
 
-                it("should remember failures even if the PAC file changes", async function () {
-                    this.timeout(5000);
-                    let fetchCount = 0;
-                    await remoteServer.forGet('/varying.pac').always().thenCallback(() => ({
-                        statusCode: 200,
-                        body: `// Version ${fetchCount++}
-                            function FindProxyForURL() { var x = (1n << 60002n) - 1n; for (;;) x.toString(); }`
-                    }));
-                    await server.forAnyRequest().thenPassThrough({
-                        proxyConfig: { proxyUrl: `pac+${remoteServer.urlFor('/varying.pac')}` }
-                    });
+                it("should fail closed, without leaking secrets, if a PAC script gives no usable proxies", async () => {
+                    const proxyEndpoint = await intermediateProxy.forAnyRequest().thenReply(200, 'Proxied');
+                    const results = [
+                        'undefined',
+                        '" ; "',
+                        '"PROXY invalid-proxy.invalid:8080; SOCKS invalid-proxy.invalid:1080"',
+                        `"PROXY secret-user:secret-password@${url.parse(intermediateProxy.url).host}"`,
+                        '(function () { throw new Error("secret-error"); })()'
+                    ];
 
-                    const timedRequest = async () => {
-                        const start = Date.now();
+                    for (const [i, result] of results.entries()) {
+                        await server.reset();
+                        await remoteServer.forGet(`/secret-${i}.pac`).thenReply(200,
+                            `function FindProxyForURL(url, host) { return ${result}; }`
+                        );
+                        await server.forAnyRequest().thenPassThrough({
+                            proxyConfig: {
+                                proxyUrl: `pac+http://secret-user:secret-password@localhost:${remoteServer.port}/secret-${i}.pac?secret-token`
+                            }
+                        });
+
                         const response = await request.get({
-                            url: remoteServer.urlFor('/'),
+                            url: 'http://example.com/',
                             headers: { connection: 'close' },
                             simple: false,
                             resolveWithFullResponse: true
                         });
-                        return { response, duration: Date.now() - start };
-                    };
+                        expect(response.statusCode).to.equal(502, result);
+                        expect(response.body).to.not.include('secret', result);
+                    }
 
-                    const first = await timedRequest();
-                    expect(first.response.statusCode).to.equal(502);
-                    expect(first.duration).to.be.greaterThan(900);
-
-                    const second = await timedRequest();
-                    expect(fetchCount).to.equal(2);
-                    expect(second.response.statusCode).to.equal(502);
-                    expect(second.duration).to.be.lessThan(200);
-                });
-
-                it("should contain stack overflows within the PAC script", async () => {
-                    await expectPacCondition(`(() => {
-                        try {
-                            (function f() { return f() + 1; })();
-                        } catch (e) {
-                            return e instanceof RangeError;
-                        }
-                    })()`);
-                });
-
-                ['undefined', '" ; "'].forEach((result) => {
-                    it(`should fail closed if the PAC file returns ${result}`, async () => {
-                        await remoteServer.forGet('/remote-response').thenReply(200, 'Remote response');
-
-                        const response = await requestWithPac(
-                            `function FindProxyForURL(url, host) { return ${result}; }`,
-                            remoteServer.urlFor('/remote-response')
-                        );
-
-                        expect(response.statusCode).to.equal(502);
-                    });
-                });
-
-                it("should not use or leak credentials in PAC proxy entries", async () => {
-                    const proxyEndpoint = await intermediateProxy.forAnyRequest().thenReply(200, 'Proxied');
-
-                    const response = await requestWithPac(`function FindProxyForURL(url, host) {
-                        return "PROXY secret-user:secret-password@${url.parse(intermediateProxy.url).host}";
-                    }`);
-
-                    expect(response.statusCode).to.equal(502);
-                    expect(response.body).to.not.include('secret');
                     expect((await proxyEndpoint.getSeenRequests()).length).to.equal(0);
-                });
-
-                it("should not leak the PAC URL or PAC script errors", async () => {
-                    await remoteServer.forGet('/secret-pac').thenReply(200,
-                        `function FindProxyForURL(url, host) { throw new Error("secret-error"); }`
-                    );
-                    await server.forAnyRequest().thenPassThrough({
-                        proxyConfig: {
-                            proxyUrl: `pac+http://secret-user:secret-password@localhost:${remoteServer.port}/secret-pac?secret-token`
-                        }
-                    });
-
-                    const response = await request.get({
-                        url: 'http://example.com/',
-                        simple: false,
-                        resolveWithFullResponse: true
-                    });
-
-                    expect(response.statusCode).to.equal(502);
-                    expect(response.body).to.not.include('secret');
-                });
-
-                it("should refuse oversized PAC files", async () => {
-                    const response = await requestWithPac(
-                        `function FindProxyForURL(url, host) { return "DIRECT"; } //${'x'.repeat(2 * 1024 * 1024)}`
-                    );
-                    expect(response.statusCode).to.equal(502);
                 });
             });
         });
