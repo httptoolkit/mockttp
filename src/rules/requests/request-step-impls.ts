@@ -184,6 +184,9 @@ export class FixedResponseStepImpl extends FixedResponseStep {
         }
 
         if (this.trailers) {
+            // As for callbacks: due to a Node bug, auto-flush on end() drops trailers silently,
+            // which it would do here when there's no body.
+            response.flushHeaders();
             response.addTrailers(this.trailers);
         }
 
@@ -234,7 +237,8 @@ async function writeResponseFromCallback(
         response.addTrailers(result.trailers);
     }
 
-    response.end(result.rawBody);
+    // An empty body is no body, so over HTTP/2 the headers end the stream, as for fixed responses:
+    response.end(result.rawBody?.length ? result.rawBody : undefined);
 }
 
 export class CallbackStepImpl extends CallbackStep {
@@ -1174,8 +1178,13 @@ export class PassThroughStepImpl extends PassThroughStep {
                     resolve();
                 } else if (originalBody) {
                     // If the original body was read, and not overridden, then send it
-                    // onward directly:
-                    clientRes.end(originalBody);
+                    // onward directly. If it was empty, the head alone ends the response (over
+                    // HTTP/2, a single HEADERS frame with END_STREAM) - unless trailers follow,
+                    // which ending with no data would drop:
+                    clientRes.end(originalBody.length || serverRes.getRawTrailers().length
+                        ? originalBody
+                        : undefined
+                    );
                     resolve();
                 } else if (serverRes.endedWithHead || (isH2Downstream && (
                     serverRes.statusCode === 204 ||
