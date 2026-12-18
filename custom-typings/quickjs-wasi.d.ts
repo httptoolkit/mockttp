@@ -38,5 +38,6 @@ declare module 'quickjs-wasi' {
         callFunction(fn: JSValueHandle, thisVal: JSValueHandle, ...args: JSValueHandle[]): JSValueHandle;
         newString(value: string): JSValueHandle;
         newFunction(name: string, fn: (...args: JSValueHandle[]) => JSValueHandle): JSValueHandle;
+        dispose(): void;
     }
 }

@@ -1,4 +1,5 @@
-import { parentPort, workerData } from 'worker_threads';
+import { parentPort } from 'worker_threads';
+import { isIPv4 } from 'net';
 import { brotliDecompress } from 'zlib';
 import { promisify } from 'util';
 
@@ -10,11 +11,9 @@ import {
     PacWorkerRequest,
     PacWorkerMessage,
     PacWorkerResponse,
-    STATE_STATUS,
-    STATE_VALUE,
-    STATUS_WAITING,
-    STATUS_RESOLVED,
-    intToIpv4
+    PacDnsQuery,
+    PacDnsAnswer,
+    getDnsQueryKey
 } from './pac-protocol';
 
 // Runs PAC scripts in QuickJS, in a worker thread so that the main thread can kill it if a script
@@ -27,26 +26,42 @@ const PAC_MEMORY_LIMIT_BYTES = 8 * 1024 * 1024;
 const PAC_STACK_LIMIT_BYTES = 256 * 1024;
 const PAC_MAX_RESULT_LENGTH = 64 * 1024;
 const MAX_LOADED_SCRIPTS = 16;
+const MAX_CACHED_DNS_ANSWERS = 1000;
 
-const sharedState = new Int32Array(workerData.sharedState as SharedArrayBuffer);
 const postMessage = (message: PacWorkerMessage) => parentPort!.postMessage(message);
 
-// Like browsers, lookups block. The main thread does the lookup and writes the result into the
-// shared state, while we wait.
-function lookupFromMainThread(message: Extract<PacWorkerMessage, { type: 'lookup' | 'local-ip' }>) {
-    Atomics.store(sharedState, STATE_STATUS, STATUS_WAITING);
-    postMessage(message);
-    Atomics.wait(sharedState, STATE_STATUS, STATUS_WAITING);
+// Answers shared by all scripts, oldest first:
+const dnsCache = new Map<string, PacDnsAnswer>();
 
-    return Atomics.load(sharedState, STATE_STATUS) === STATUS_RESOLVED
-        ? intToIpv4(Atomics.load(sharedState, STATE_VALUE))
-        : null;
+// Set when the current script needs an uncached answer. Only one script runs at a time.
+let missingDnsQuery: PacDnsQuery | undefined;
+
+function answerDnsQuery(query: PacDnsQuery): string | null {
+    if (missingDnsQuery) return null; // Already stopping
+
+    const key = getDnsQueryKey(query);
+    const answer = dnsCache.get(key);
+    if (answer && answer.cacheUntil > Date.now()) return answer.address;
+
+    // Stops the script at its next interrupt check. Until then, it sees null:
+    missingDnsQuery = query;
+    return null;
 }
+
+const resolveHostname = (hostname: string) => {
+    const lowerHostname = hostname.toLowerCase();
+    return isIPv4(hostname) ? hostname
+        : lowerHostname === 'localhost' ? '127.0.0.1'
+        : answerDnsQuery({ type: 'lookup', hostname: lowerHostname });
+};
 
 const quickJsModule = promisify(brotliDecompress)(Buffer.from(QUICKJS_WASM_BROTLI_BASE64, 'base64'))
     .then((wasm) => WebAssembly.compile(wasm));
 
-type LoadedPac = (url: string, host: string) => PacWorkerResponse;
+interface LoadedPac {
+    run: (url: string, host: string) => PacWorkerResponse;
+    dispose: () => void;
+}
 
 async function loadPac(script: string): Promise<LoadedPac> {
     let deadline = 0;
@@ -58,7 +73,7 @@ async function loadPac(script: string): Promise<LoadedPac> {
         // PACs need very little. Everything else (Promise, Proxy, typed arrays, JSON, etc) is
         // just attack surface. EVAL is required to load any script at all.
         intrinsics: Intrinsics.DATE | Intrinsics.REGEXP | Intrinsics.EVAL,
-        interruptHandler: () => Date.now() > deadline
+        interruptHandler: () => missingDnsQuery !== undefined || Date.now() > deadline
     });
 
     const returnedHandles: JSValueHandle[] = [];
@@ -69,34 +84,29 @@ async function loadPac(script: string): Promise<LoadedPac> {
         return handle;
     };
 
-    // Time spent waiting for lookups is limited by the main thread instead:
-    const lookup = (message: Parameters<typeof lookupFromMainThread>[0]) => {
-        const start = Date.now();
-        try {
-            return lookupFromMainThread(message);
-        } finally {
-            deadline += Date.now() - start;
-        }
-    };
-
     const defineHostFunction = (name: string, fn: (...args: JSValueHandle[]) => JSValueHandle) => {
         const handle = vm.newFunction(name, fn);
         vm.global.setProp(name, handle);
         handle.dispose();
     };
-    defineHostFunction('dnsResolve', (hostname) => toHandle(hostname?.isString
-        ? lookup({ type: 'lookup', hostname: hostname.toString() })
-        : null
-    ));
-    defineHostFunction('myIpAddress', () => toHandle(lookup({ type: 'local-ip' })));
+    defineHostFunction('dnsResolve', (hostname) =>
+        toHandle(hostname?.isString ? resolveHostname(hostname.toString()) : null)
+    );
+    defineHostFunction('myIpAddress', () => toHandle(answerDnsQuery({ type: 'local-ip' })));
 
-    deadline = Date.now() + PAC_EXECUTION_TIMEOUT_MS;
-    vm.evalCode(PAC_UTILS_SCRIPT, 'pac-utils.js').dispose();
-    vm.evalCode(script, 'proxy.pac').dispose();
-    const findProxyForUrl = vm.global.getProp('FindProxyForURL');
-    if (findProxyForUrl.typeof !== 'function') throw new Error('No FindProxyForURL function');
+    let findProxyForUrl: JSValueHandle;
+    try {
+        deadline = Date.now() + PAC_EXECUTION_TIMEOUT_MS;
+        vm.evalCode(PAC_UTILS_SCRIPT, 'pac-utils.js').dispose();
+        vm.evalCode(script, 'proxy.pac').dispose();
+        findProxyForUrl = vm.global.getProp('FindProxyForURL');
+        if (findProxyForUrl.typeof !== 'function') throw new Error('No FindProxyForURL function');
+    } catch (e) {
+        vm.dispose();
+        throw e;
+    }
 
-    return (url, host) => {
+    const run = (url: string, host: string): PacWorkerResponse => {
         const args = [vm.newString(url), vm.newString(host)];
         deadline = Date.now() + PAC_EXECUTION_TIMEOUT_MS;
         try {
@@ -114,40 +124,57 @@ async function loadPac(script: string): Promise<LoadedPac> {
             returnedHandles.splice(0).forEach((handle) => handle.dispose());
         }
     };
+
+    return { run, dispose: () => vm.dispose() };
 }
 
 // Scripts are shared by every connection using the same PAC file, most recently used last:
 const loadedPacs = new Map<string, { script: string, pac: LoadedPac }>();
 
-async function handleRequest({ key, script, url, host }: PacWorkerRequest): Promise<PacWorkerResponse> {
+async function handleRequest(request: PacWorkerRequest): Promise<PacWorkerResponse> {
+    const { key, script, url, host, newDnsAnswers } = request;
+
+    for (const [queryKey, answer] of newDnsAnswers) {
+        dnsCache.delete(queryKey);
+        dnsCache.set(queryKey, answer);
+        if (dnsCache.size > MAX_CACHED_DNS_ANSWERS) {
+            dnsCache.delete(dnsCache.keys().next().value!);
+        }
+    }
+    missingDnsQuery = undefined;
+
     const loaded = loadedPacs.get(key);
     loadedPacs.delete(key);
+    if (loaded && loaded.script !== script) loaded.pac.dispose();
 
-    let pac = loaded?.script === script ? loaded.pac : undefined;
-    if (!pac) {
-        try {
-            pac = await loadPac(script);
-        } catch {
-            return { type: 'load-failed' };
-        }
+    let pac: LoadedPac;
+    try {
+        pac = loaded?.script === script ? loaded.pac : await loadPac(script);
+    } catch {
+        return { type: 'load-failed' };
+    }
+    const response = pac.run(url, host);
+
+    // Failures may leave a VM in a bad state, so we only keep VMs that worked. That excludes runs
+    // stopped for DNS, which may have stored the wrong (null) answers in their global state.
+    if (response.type !== 'result' || missingDnsQuery) {
+        pac.dispose();
+        return response;
     }
 
-    const response = pac(url, host);
-
-    // Failures may leave a VM in a bad state, so we only keep VMs that worked:
-    if (response.type === 'result') {
-        loadedPacs.set(key, { script, pac });
-        if (loadedPacs.size > MAX_LOADED_SCRIPTS) {
-            loadedPacs.delete(loadedPacs.keys().next().value!);
-        }
+    loadedPacs.set(key, { script, pac });
+    if (loadedPacs.size > MAX_LOADED_SCRIPTS) {
+        const [oldestKey, oldest] = loadedPacs.entries().next().value!;
+        loadedPacs.delete(oldestKey);
+        oldest.pac.dispose();
     }
-
     return response;
 }
 
 quickJsModule.then(() => {
     parentPort!.on('message', async (request: PacWorkerRequest) => {
-        postMessage(await handleRequest(request));
+        const response = await handleRequest(request);
+        postMessage(missingDnsQuery ? { type: 'dns-needed', query: missingDnsQuery } : response);
     });
     postMessage({ type: 'ready' });
 });

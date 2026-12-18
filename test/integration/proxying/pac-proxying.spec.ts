@@ -32,10 +32,12 @@ describe("Forwarding via a PAC file", () => {
         });
     };
 
-    it("should forward via the proxy chosen by the PAC file", async () => {
+    it("should forward via the proxy chosen by the PAC file, using DNS", async () => {
         const proxyEndpoint = await intermediateProxy.forAnyRequest().thenPassThrough();
         await forwardViaPac('/via-proxy.pac', `
-            return "PROXY localhost:${intermediateProxy.port}";
+            return isInNet(host, "127.0.0.0", "255.0.0.0") && dnsResolve("unresolvable.invalid") === null
+                ? "PROXY localhost:${intermediateProxy.port}"
+                : "DIRECT";
         `);
 
         const response = await fetch(server.urlFor('/remote-response'));
@@ -43,19 +45,6 @@ describe("Forwarding via a PAC file", () => {
         expect(response.status).to.equal(200);
         expect(await response.text()).to.equal('Remote response');
         expect((await proxyEndpoint.getSeenRequests()).length).to.equal(1);
-    });
-
-    it("should support DNS lookups in PAC files", async () => {
-        await forwardViaPac('/dns.pac', `
-            return isInNet(dnsResolve("localhost"), "127.0.0.0", "255.0.0.0") && isResolvable(host)
-                ? "DIRECT"
-                : "PROXY invalid-proxy.invalid:8080";
-        `);
-
-        const response = await fetch(server.urlFor('/remote-response'));
-
-        expect(response.status).to.equal(200);
-        expect(await response.text()).to.equal('Remote response');
     });
 
     it("should quickly fail, and then recover, if a PAC script blocks", async function () {

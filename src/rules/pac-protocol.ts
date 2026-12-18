@@ -1,36 +1,34 @@
 // Shared between the main thread (pac-runner) and the PAC worker (pac-worker).
 
+// The worker never waits for DNS. Instead, scripts stop at the first query the worker can't
+// answer from its cache, and the worker returns that query. The main thread resolves it, and then
+// reruns the script, sending the answer (and any others received since) for the worker to cache.
+export type PacDnsQuery =
+    | { type: 'lookup', hostname: string } // Lowercase
+    | { type: 'local-ip' };
+
+export const getDnsQueryKey = (query: PacDnsQuery) =>
+    query.type === 'lookup' ? `lookup:${query.hostname}` : 'local-ip';
+
+export interface PacDnsAnswer {
+    address: string | null;
+    cacheUntil: number;
+}
+
 export interface PacWorkerRequest {
     key: string;
     script: string;
     url: string;
     host: string;
+    newDnsAnswers: Map<string, PacDnsAnswer>; // By query key
 }
-
-// Messages from the worker. Lookups are requested while the worker blocks, waiting for the
-// answer to be written to the shared state buffer.
-export type PacWorkerMessage =
-    | { type: 'ready' }
-    | { type: 'lookup', hostname: string }
-    | { type: 'local-ip' }
-    | PacWorkerResponse;
 
 export type PacWorkerResponse =
     | { type: 'load-failed' }
     | { type: 'run-failed' }
+    | { type: 'dns-needed', query: PacDnsQuery }
     | { type: 'result', result: string | undefined };
 
-// Shared state layout: [status, IPv4 address as a 32 bit int]
-export const STATE_STATUS = 0;
-export const STATE_VALUE = 1;
-export const STATE_SIZE = 2;
-
-export const STATUS_WAITING = 0;
-export const STATUS_RESOLVED = 1;
-export const STATUS_UNRESOLVED = 2;
-
-export const ipv4ToInt = (ip: string) =>
-    ip.split('.').reduce((result, octet) => (result << 8) | parseInt(octet, 10), 0);
-
-export const intToIpv4 = (value: number) =>
-    [24, 16, 8, 0].map((shift) => (value >>> shift) & 255).join('.');
+export type PacWorkerMessage =
+    | { type: 'ready' }
+    | PacWorkerResponse;

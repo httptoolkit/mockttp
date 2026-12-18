@@ -7,109 +7,49 @@ import { once } from 'events';
 
 import {
     PacWorkerRequest,
-    PacWorkerMessage,
     PacWorkerResponse,
-    STATE_SIZE,
-    STATE_STATUS,
-    STATE_VALUE,
-    STATUS_RESOLVED,
-    STATUS_UNRESOLVED,
-    ipv4ToInt
+    PacDnsQuery,
+    PacDnsAnswer,
+    getDnsQueryKey
 } from './pac-protocol';
 
-// Scripts normally stop themselves within 200ms to load and 200ms to run, plus at most
-// DNS_LOOKUP_BUDGET_MS waiting for DNS. This is the backstop for anything QuickJS can't interrupt,
-// at which point we kill the whole worker:
+// Scripts normally stop themselves within 200ms to load and 200ms to run. This is the backstop for
+// anything QuickJS can't interrupt, at which point we kill the whole worker:
 const WORKER_RUN_TIMEOUT_MS = 1000;
-const DNS_LOOKUP_BUDGET_MS = 500;
 const WORKER_STARTUP_TIMEOUT_MS = 10_000;
-const DNS_CACHE_MS = 60_000;
-const MAX_DNS_CACHE_ENTRIES = 1000;
-const LOCAL_IP_CACHE_MS = 10_000;
 
 const FAILED_SCRIPT_RETRY_MS = 10_000;
-const MAX_QUEUED_RUNS = 1000;
 const MAX_FAILED_SCRIPTS = 1000;
+const MAX_PENDING_RUNS = 1000;
+
+// Runs wait for DNS outside the queue, so slow DNS only delays the runs that need it, and by at
+// most DNS_QUERY_TIMEOUT_MS per query (shared by all runs waiting for that query).
+const DNS_QUERY_TIMEOUT_MS = 500;
+const MAX_DNS_QUERIES_PER_RUN = 4;
+const MAX_DNS_QUERIES_IN_PROGRESS = 1000;
+const DNS_CACHE_MS = 60_000;
+const DNS_TIMEOUT_CACHE_MS = 10_000;
+const LOCAL_IP_CACHE_MS = 10_000;
 
 export interface PacScript {
     // Identifies the PAC configuration (not the content, which a hostile server could vary):
     key: string;
     script: string;
-    usesDns: boolean;
 }
-
-// The functions that can trigger DNS lookups (our helpers all use dnsResolve):
-const PAC_DNS_FUNCTION_REGEX = /\b(dnsResolve|isResolvable|isInNet)\b/;
-
-export const createPacScript = (key: string, script: string): PacScript =>
-    ({ key, script, usesDns: PAC_DNS_FUNCTION_REGEX.test(script) });
 
 export type PacRunResult = Extract<PacWorkerResponse, { type: 'result' }>;
 
-interface QueuedRun {
+interface PendingRun {
     pac: PacScript;
     url: string;
     host: string;
+    dnsQueryCount: number;
     resolve: (result: PacRunResult) => void;
     reject: (error: Error) => void;
 }
 
-interface RunningWorker {
-    worker: Worker;
-    state: Int32Array;
-}
-
 // Thrown when a script must be blocked from running again:
 class ScriptFailure extends Error {}
-
-// Caches results briefly, sharing them with concurrent callers. Oldest entries first.
-class ExpiringCache<T> {
-    private entries = new Map<string, { value: Promise<T>, expires: number }>();
-
-    constructor(
-        private readonly ttlMs: number,
-        private readonly maxEntries: number
-    ) {}
-
-    get(key: string, load: () => Promise<T>): Promise<T> {
-        const entry = this.entries.get(key);
-        if (entry && entry.expires > Date.now()) return entry.value;
-
-        this.entries.delete(key);
-        const value = load();
-        this.entries.set(key, { value, expires: Date.now() + this.ttlMs });
-        if (this.entries.size > this.maxEntries) {
-            this.entries.delete(this.entries.keys().next().value!);
-        }
-        return value;
-    }
-}
-
-const dnsCache = new ExpiringCache<string | null>(DNS_CACHE_MS, MAX_DNS_CACHE_ENTRIES);
-
-const getFixedIpv4 = (hostname: string) =>
-    net.isIPv4(hostname) ? hostname
-    : hostname.toLowerCase() === 'localhost' ? '127.0.0.1'
-    : undefined;
-
-const resolveIpv4 = (hostname: string) =>
-    dnsCache.get(hostname.toLowerCase(), () =>
-        dns.promises.lookup(hostname, { family: 4 }).then(({ address }) => address, () => null)
-    );
-
-// Like a failed lookup, lookups beyond the time budget return null, so slow DNS can't block scripts.
-// Slow lookups still complete in the background though, so later runs can use the result.
-async function lookupIpv4(hostname: string, timeoutMs: number): Promise<string | null> {
-    const fixedIp = getFixedIpv4(hostname);
-    if (fixedIp) return fixedIp;
-    if (timeoutMs <= 0) return null;
-
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    return Promise.race([
-        resolveIpv4(hostname),
-        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs); })
-    ]).finally(() => clearTimeout(timer));
-}
 
 const getInterfaceIpv4 = () =>
     Object.values(os.networkInterfaces())
@@ -136,8 +76,10 @@ async function lookupLocalIpv4(): Promise<string> {
     return getInterfaceIpv4();
 }
 
-const localIpCache = new ExpiringCache<string>(LOCAL_IP_CACHE_MS, 1);
-const getLocalIpv4 = () => localIpCache.get('', lookupLocalIpv4);
+const queryDns = (query: PacDnsQuery): Promise<string | null> =>
+    query.type === 'local-ip'
+        ? lookupLocalIpv4()
+        : dns.promises.lookup(query.hostname, { family: 4 }).then(({ address }) => address, () => null);
 
 /**
  * Runs PAC scripts one at a time in a single, lazily started worker. If a script blocks the
@@ -147,38 +89,53 @@ const getLocalIpv4 = () => localIpCache.get('', lookupLocalIpv4);
  */
 class PacRunner {
 
-    private worker: Promise<RunningWorker> | undefined;
+    private worker: Promise<Worker> | undefined;
     private failedScripts = new Map<string, number>(); // Key to retry time, oldest first
 
-    private queue: QueuedRun[] = [];
+    private queue: PendingRun[] = [];
     private isProcessing = false;
+    private pendingRunCount = 0;
+
+    // Queries in progress, shared by every run that needs them. Their deadline is shared too, so
+    // timeouts always come before any late answer, which then replaces them.
+    private dnsQueries = new Map<string, { completed: Promise<void>, deadline: number }>();
+
+    // Answers to send to the worker (which caches them) with its next request:
+    private newDnsAnswers = new Map<string, PacDnsAnswer>();
 
     run(pac: PacScript, url: string, host: string): Promise<PacRunResult> {
         if (this.hasFailed(pac.key)) {
             return Promise.reject(new Error('PAC script previously failed'));
         }
-        if (this.queue.length >= MAX_QUEUED_RUNS) {
-            return Promise.reject(new Error('Too many queued PAC script runs'));
+        if (this.pendingRunCount >= MAX_PENDING_RUNS) {
+            return Promise.reject(new Error('Too many pending PAC script runs'));
         }
 
-        // Most DNS-using scripts look up the target, so we start that early, in parallel with
-        // other queued runs. We don't otherwise, to avoid leaking hostnames to DNS unnecessarily.
-        if (pac.usesDns && !net.isIP(host) && !getFixedIpv4(host)) resolveIpv4(host);
-
-        return new Promise((resolve, reject) => {
-            this.queue.push({ pac, url, host, resolve, reject });
+        this.pendingRunCount++;
+        return new Promise<PacRunResult>((resolve, reject) => {
+            this.queue.push({
+                pac, url, host,
+                dnsQueryCount: 0,
+                resolve,
+                reject
+            });
             this.processQueue();
-        });
+        }).finally(() => { this.pendingRunCount--; });
     }
 
     private async processQueue() {
         if (this.isProcessing) return;
         this.isProcessing = true;
         try {
-            let run: QueuedRun | undefined;
+            let run: PendingRun | undefined;
             while ((run = this.queue.shift())) {
                 try {
-                    run.resolve(await this.execute(run));
+                    const response = await this.execute(run);
+                    if (response.type === 'dns-needed') {
+                        this.waitForDnsAndRequeue(run, response.query).catch(run.reject);
+                    } else {
+                        run.resolve(response);
+                    }
                 } catch (e) {
                     run.reject(e as Error);
                 }
@@ -188,12 +145,74 @@ class PacRunner {
         }
     }
 
-    private async execute({ pac, url, host }: QueuedRun): Promise<PacRunResult> {
+    private async waitForDnsAndRequeue(run: PendingRun, query: PacDnsQuery) {
+        if (++run.dnsQueryCount > MAX_DNS_QUERIES_PER_RUN) {
+            run.reject(new Error('PAC script needed too many DNS lookups'));
+            return;
+        }
+
+        await this.waitForDnsQuery(query);
+        this.queue.push(run);
+        this.processQueue();
+    }
+
+    private async waitForDnsQuery(query: PacDnsQuery): Promise<void> {
+        const key = getDnsQueryKey(query);
+        const pending = this.dnsQueries.get(key) ??
+            (this.dnsQueries.size < MAX_DNS_QUERIES_IN_PROGRESS ? this.startDnsQuery(query) : undefined);
+
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const answeredInTime = pending && await Promise.race([
+            pending.completed.then(() => true),
+            new Promise<false>((resolve) => {
+                timer = setTimeout(() => resolve(false), Math.max(pending.deadline - Date.now(), 0));
+            })
+        ]).finally(() => clearTimeout(timer));
+
+        if (!answeredInTime) {
+            // Like a failed lookup, which for the local IP means using the interface list:
+            const fallback = query.type === 'local-ip' ? getInterfaceIpv4() : null;
+            this.addDnsAnswer(key, fallback, DNS_TIMEOUT_CACHE_MS);
+        }
+    }
+
+    private startDnsQuery(query: PacDnsQuery) {
+        const key = getDnsQueryKey(query);
+        const cacheMs = query.type === 'local-ip' ? LOCAL_IP_CACHE_MS : DNS_CACHE_MS;
+        const pending = {
+            completed: queryDns(query).then((address) => {
+                this.dnsQueries.delete(key);
+                this.addDnsAnswer(key, address, cacheMs);
+            }),
+            deadline: Date.now() + DNS_QUERY_TIMEOUT_MS
+        };
+        this.dnsQueries.set(key, pending);
+        return pending;
+    }
+
+    private addDnsAnswer(key: string, address: string | null, cacheMs: number) {
+        this.newDnsAnswers.set(key, { address, cacheUntil: Date.now() + cacheMs });
+    }
+
+    private takeNewDnsAnswers() {
+        const answers = this.newDnsAnswers;
+        this.newDnsAnswers = new Map();
+        return answers;
+    }
+
+    private async execute(run: PendingRun) {
+        const { pac, url, host } = run;
         if (this.hasFailed(pac.key)) throw new Error('PAC script previously failed');
 
         let response: PacWorkerResponse;
         try {
-            response = await this.send({ key: pac.key, script: pac.script, url, host });
+            response = await this.send({
+                key: pac.key,
+                script: pac.script,
+                url,
+                host,
+                newDnsAnswers: this.takeNewDnsAnswers()
+            });
         } catch (e) {
             if (!(e instanceof ScriptFailure)) throw e;
             this.recordFailedScript(pac.key);
@@ -217,9 +236,9 @@ class PacRunner {
         }
     }
 
-    private getWorker(): Promise<RunningWorker> {
+    private getWorker(): Promise<Worker> {
         if (!this.worker) {
-            const workerPromise: Promise<RunningWorker> = this.startWorker(() => {
+            const workerPromise: Promise<Worker> = this.startWorker(() => {
                 if (this.worker === workerPromise) this.resetWorker();
             }).catch(() => {
                 if (this.worker === workerPromise) this.worker = undefined;
@@ -231,13 +250,11 @@ class PacRunner {
         return this.worker;
     }
 
-    private async startWorker(onExit: () => void): Promise<RunningWorker> {
+    private async startWorker(onExit: () => void): Promise<Worker> {
         const { PAC_WORKER_SOURCE } = await import('./pac-worker-source');
 
-        const sharedState = new SharedArrayBuffer(STATE_SIZE * Int32Array.BYTES_PER_ELEMENT);
         const worker = new Worker(PAC_WORKER_SOURCE, {
             eval: true,
-            workerData: { sharedState },
             resourceLimits: { maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 16 }
         });
         worker.unref(); // Only ref'd while running something
@@ -252,62 +269,37 @@ class PacRunner {
             worker.terminate();
             throw e;
         }
-        return { worker, state: new Int32Array(sharedState) };
+        return worker;
     }
 
     private resetWorker() {
         const worker = this.worker;
         this.worker = undefined;
-        worker?.then(({ worker }) => worker.terminate(), () => {});
+        worker?.then((worker) => worker.terminate(), () => {});
     }
 
     private async send(request: PacWorkerRequest): Promise<PacWorkerResponse> {
-        const { worker, state } = await this.getWorker();
+        const worker = await this.getWorker();
 
         worker.ref();
         worker.postMessage(request);
-        // Only time spent waiting for DNS counts, so slow loading or a busy event loop can't use it up:
-        let dnsBudgetMs = DNS_LOOKUP_BUDGET_MS;
 
         try {
             return await new Promise<PacWorkerResponse>((resolve, reject) => {
-                let isDone = false;
                 const timer = setTimeout(() => {
                     finish();
                     reject(new ScriptFailure('PAC worker timed out'));
                 }, WORKER_RUN_TIMEOUT_MS);
 
-                const answerLookup = async (message: Extract<PacWorkerMessage, { type: 'lookup' | 'local-ip' }>) => {
-                    const lookupStart = Date.now();
-                    const answer = message.type === 'local-ip'
-                        ? await getLocalIpv4()
-                        : await lookupIpv4(message.hostname, dnsBudgetMs);
-                    if (message.type === 'lookup') dnsBudgetMs -= Date.now() - lookupStart;
-                    if (isDone) return;
-
-                    if (answer === null) {
-                        Atomics.store(state, STATE_STATUS, STATUS_UNRESOLVED);
-                    } else {
-                        Atomics.store(state, STATE_VALUE, ipv4ToInt(answer));
-                        Atomics.store(state, STATE_STATUS, STATUS_RESOLVED);
-                    }
-                    Atomics.notify(state, STATE_STATUS);
-                };
-
-                const onMessage = (message: PacWorkerMessage) => {
-                    if (message.type === 'lookup' || message.type === 'local-ip') {
-                        answerLookup(message);
-                    } else if (message.type !== 'ready') {
-                        finish();
-                        resolve(message);
-                    }
+                const onMessage = (response: PacWorkerResponse) => {
+                    finish();
+                    resolve(response);
                 };
                 const onFailure = () => {
                     finish();
                     reject(new ScriptFailure('PAC worker failed'));
                 };
                 const finish = () => {
-                    isDone = true;
                     clearTimeout(timer);
                     worker.off('message', onMessage);
                     worker.off('error', onFailure);

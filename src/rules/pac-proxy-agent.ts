@@ -9,7 +9,7 @@ import { Agent, AgentConnectOpts } from 'agent-base';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 
 import { ConnectProxyAgent } from './connect-proxy-agent';
-import { runPacScript, createPacScript, PacScript } from './pac-runner';
+import { runPacScript, PacScript } from './pac-runner';
 
 // PAC files are untrusted code, so everything about them is tightly limited:
 const PAC_FETCH_TIMEOUT_MS = 10_000;
@@ -124,7 +124,7 @@ export class PacProxyAgent extends Agent {
     private getPacScript() {
         if (!this.pacScript) {
             this.pacScript = fetchPacFile(this.pacUrl, this.ca)
-                .then((script) => createPacScript(this.pacUrl.href, script));
+                .then((script) => ({ key: this.pacUrl.href, script }));
             this.pacScript.catch(() => { this.pacScript = undefined; });
         }
         return this.pacScript;

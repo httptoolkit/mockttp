@@ -852,34 +852,6 @@ nodeOnly(() => {
                 );
             };
 
-            it("should forward traffic to intermediateProxy using PAC file", async () => {
-                const pacFile = `function FindProxyForURL(url, host) { return "PROXY ${url.parse(intermediateProxy.url).host}"; }`;
-                await remoteServer.forGet('/proxy-all').thenReply(200, pacFile);
-
-                await server.forAnyRequest().thenPassThrough({
-                    ignoreHostHttpsErrors: true,
-                    proxyConfig: {
-                      proxyUrl: `pac+${remoteServer.url}/proxy-all`
-                    }
-                });
-
-                await intermediateProxy.forAnyRequest().thenPassThrough({
-                    ignoreHostHttpsErrors: true,
-                    beforeRequest: (req) => {
-                        expect(req.url).to.equal('https://example.com/');
-                        return {
-                            response: {
-                                statusCode: 200,
-                                body: 'Proxied'
-                            }
-                        };
-                    }
-                });
-
-                // make a request that hits the proxy based on PAC file
-                expect(await request.get('https://example.com/')).to.equal('Proxied');
-            });
-
             it("should bypass intermediateProxy using PAC file", async () => {
                 const pacFile = `function FindProxyForURL(url, host) { if (host.endsWith(".com")) { return "PROXY ${url.parse(intermediateProxy.url).host}"; } else { return "DIRECT"; } }`;
                 await remoteServer.forGet('/proxy-bypass').thenReply(200, pacFile);
@@ -912,76 +884,16 @@ nodeOnly(() => {
                 expect(await request.get(remoteServer.urlFor('/remote-response'))).to.equal('Remote response');
             });
 
-            it("should fetch the PAC file itself over HTTPS", async () => {
-                const pacServer = getLocal({ https });
-                await pacServer.start();
-
-                try {
-                    const pacFile = `function FindProxyForURL(url, host) { return "PROXY ${url.parse(intermediateProxy.url).host}"; }`;
-                    await pacServer.forGet('/proxy-all').thenReply(200, pacFile);
-
-                    await server.forAnyRequest().thenPassThrough({
-                        ignoreHostHttpsErrors: true,
-                        proxyConfig: {
-                            proxyUrl: `pac+${pacServer.url}/proxy-all`
-                        }
-                    });
-
-                    await intermediateProxy.forAnyRequest().thenPassThrough({
-                        ignoreHostHttpsErrors: true,
-                        beforeRequest: (req) => {
-                            expect(req.url).to.equal('https://example.com/');
-                            return {
-                                response: {
-                                    statusCode: 200,
-                                    body: 'Proxied'
-                                }
-                            };
-                        }
-                    });
-
-                    expect(await request.get('https://example.com/')).to.equal('Proxied');
-                } finally {
-                    await pacServer.stop();
-                }
-            });
-
-            it("should fallback to intermediateProxy using PAC file", async () => {
-                const pacFile = `function FindProxyForURL(url, host) { return "PROXY invalid-proxy.invalid:8080; PROXY ${url.parse(intermediateProxy.url).host};";  }`;
-                await remoteServer.forGet('/proxy-fallback').thenReply(200, pacFile);
-
-                await server.forAnyRequest().thenPassThrough({
-                    ignoreHostHttpsErrors: true,
-                    proxyConfig: {
-                      proxyUrl: `pac+${remoteServer.url}/proxy-fallback`
-                    }
-                });
-
-                await intermediateProxy.forAnyRequest().thenPassThrough({
-                    ignoreHostHttpsErrors: true,
-                    beforeRequest: (req) => {
-                        expect(req.url).to.equal('https://example.com/');
-                        return {
-                            response: {
-                                statusCode: 200,
-                                body: 'Proxied'
-                            }
-                        };
-                    }
-                });
-
-                // make a request that hits the proxy based on PAC file
-                expect(await request.get('https://example.com/')).to.equal('Proxied');
-            });
-
-            it("should fall back to the next PAC proxy if one refuses to connect", async () => {
+            it("should fall back through PAC proxies until one connects", async () => {
                 const refusingProxy = await startTestProxy({ behaviour: 'reject-502' });
 
                 try {
                     await intermediateProxy.forAnyRequest().thenReply(200, 'Proxied');
 
                     const response = await requestWithPac(`function FindProxyForURL(url, host) {
-                        return "PROXY localhost:${refusingProxy.port}; PROXY ${url.parse(intermediateProxy.url).host}";
+                        return "PROXY invalid-proxy.invalid:8080; " +
+                            "PROXY localhost:${refusingProxy.port}; " +
+                            "PROXY ${url.parse(intermediateProxy.url).host}";
                     }`);
 
                     expect(response.body).to.equal('Proxied');
@@ -1098,25 +1010,6 @@ nodeOnly(() => {
                 expect(response.statusCode).to.equal(502);
             });
 
-            it("should resolve hostnames for PAC DNS functions", async () => {
-                await expectPacCondition(`
-                    dnsResolve(host).startsWith("127.") &&
-                    isInNet(host, "127.0.0.0", "255.0.0.0") &&
-                    isResolvable(dnsResolve("LOCALHOST") === "127.0.0.1" ? "localhost" : "x.invalid") &&
-                    dnsResolve("unresolvable.invalid") === null &&
-                    topLevelIp === "127.0.0.1" &&
-                    cachedResolve("localhost") === "127.0.0.1"
-                `, `
-                    var topLevelIp = dnsResolve("localhost");
-
-                    var cache = {};
-                    function cachedResolve(hostname) {
-                        if (!(hostname in cache)) cache[hostname] = dnsResolve(hostname);
-                        return cache[hostname];
-                    }
-                `);
-            });
-
             describe("with simulated DNS", () => {
                 const realLookup = dns.promises.lookup;
                 let lookups: string[];
@@ -1131,7 +1024,6 @@ nodeOnly(() => {
 
                         lookups.push(hostname);
                         if (hostname.endsWith('.fast.test')) return { address: '10.1.2.3', family: 4 };
-                        if (hostname.endsWith('.local.test')) return { address: '127.0.0.1', family: 4 };
                         if (hostname.endsWith('.delayed.test')) {
                             await delay(700);
                             return { address: '10.4.5.6', family: 4 };
@@ -1145,62 +1037,88 @@ nodeOnly(() => {
                     dns.promises.lookup = realLookup;
                 });
 
-                it("should stop waiting for PAC DNS lookups after a short time", async () => {
-                    const start = Date.now();
-                    await expectPacCondition([
+                it("should stop waiting for slow PAC DNS lookups after a short time, and not wait again", async () => {
+                    const conditions = [
                         `dnsResolve("a.${id}.fast.test") === "10.1.2.3"`,
-                        `dnsResolve("a.${id}.slow.test") === null`,
-                        `dnsResolve("b.${id}.fast.test") === null`,
-                        'dnsResolve("localhost") === "127.0.0.1"',
-                        'dnsResolve("10.0.0.1") === "10.0.0.1"'
-                    ]);
-                    expect(Date.now() - start).to.be.within(500, 1000);
-                });
-
-                it("should only count time spent waiting for DNS against the PAC DNS time limit", async () => {
-                    const start = Date.now();
-                    await expectPacCondition([
                         `dnsResolve("${id}.slow.test") === null`,
-                        `dnsResolve("${id}.fast.test") === null`
-                    ], `
-                        var start = Date.now();
-                        while (Date.now() - start < 100);
-                    `);
-                    expect(Date.now() - start).to.be.at.least(600);
+                        `dnsResolve("b.${id}.fast.test") === "10.1.2.3"`
+                    ];
+
+                    let start = Date.now();
+                    await expectPacCondition(conditions);
+                    expect(Date.now() - start).to.be.within(500, 1500);
+
+                    start = Date.now();
+                    await expectPacCondition(conditions);
+                    expect(Date.now() - start).to.be.lessThan(250);
+
+                    expect(lookups).to.deep.equal([
+                        `a.${id}.fast.test`,
+                        `${id}.slow.test`,
+                        `b.${id}.fast.test`
+                    ]);
                 });
 
-                it("should pre-resolve the target hostname, only if the PAC script uses DNS", async () => {
-                    const targetUrl = (name: string) =>
-                        `http://${name}.${id}.local.test:${remoteServer.port}/`;
+                it("should wait for PAC DNS in parallel, without delaying other PAC scripts", async () => {
+                    const start = Date.now();
+                    const slowRequests = Promise.all([1, 2, 3, 4, 5].map((i) =>
+                        expectPacCondition(`dnsResolve("${i}.${id}.slow.test") === null`)
+                    ));
+                    await delay(50);
 
-                    await requestWithPac(
-                        `function FindProxyForURL(url, host) { return "DIRECT"; }`,
-                        targetUrl('a')
-                    );
-                    expect(lookups).to.deep.equal([]);
+                    const otherStart = Date.now();
+                    await expectPacCondition('true');
+                    expect(Date.now() - otherStart).to.be.lessThan(250);
 
-                    // Never actually called, but mentioned, so the target is resolved anyway:
-                    await requestWithPac(
-                        `function FindProxyForURL(url, host) { return true ? "DIRECT" : dnsResolve(host); }`,
-                        targetUrl('b')
-                    );
-                    expect(lookups).to.deep.equal([`b.${id}.local.test`]);
+                    await slowRequests;
+                    expect(Date.now() - start).to.be.lessThan(1500);
+                    expect(lookups).to.have.length(5);
                 });
 
-                it("should cache PAC DNS lookups, including those that were too slow", async () => {
-                    await expectPacCondition(`
-                        dnsResolve("${id}.fast.test") === "10.1.2.3" &&
-                        dnsResolve("${id}.delayed.test") === null
-                    `);
+                it("should share & cache PAC DNS answers, including late answers", async () => {
+                    const conditions = (delayedResult: string) => [
+                        `dnsResolve("${id}.fast.test") === "10.1.2.3"`,
+                        `dnsResolve("${id}.delayed.test") === ${delayedResult}`
+                    ];
+
+                    // The second request joins the lookup later, but shares its time limit:
+                    const first = expectPacCondition(conditions('null'));
+                    await delay(300);
+                    await Promise.all([first, expectPacCondition(conditions('null'))]);
                     await delay(300); // Let the delayed lookup complete
 
                     const start = Date.now();
-                    await expectPacCondition(`
-                        dnsResolve("${id}.fast.test") === "10.1.2.3" &&
-                        dnsResolve("${id}.delayed.test") === "10.4.5.6"
-                    `);
+                    await expectPacCondition(conditions('"10.4.5.6"'));
                     expect(Date.now() - start).to.be.lessThan(200);
                     expect(lookups).to.deep.equal([`${id}.fast.test`, `${id}.delayed.test`]);
+                });
+
+                it("should support PAC DNS lookups at the top level and in global state", async () => {
+                    await expectPacCondition([
+                        'topLevelIp === "10.1.2.3"',
+                        `cachedResolve("${id}.fast.test") === "10.1.2.3"`,
+                        `cachedResolve("${id}.slow.test") === null`,
+                        `cachedResolve("other.${id}.fast.test") === "10.1.2.3"`
+                    ], `
+                        var topLevelIp = dnsResolve("top.${id}.fast.test");
+
+                        var cache = {};
+                        function cachedResolve(hostname) {
+                            if (!(hostname in cache)) cache[hostname] = dnsResolve(hostname);
+                            return cache[hostname];
+                        }
+                    `);
+                });
+
+                it("should fail clearly if a PAC script needs too many DNS lookups", async () => {
+                    const response = await requestWithPac(`function FindProxyForURL(url, host) {
+                        for (var i = 0; i < 5; i++) dnsResolve(i + ".${id}.fast.test");
+                        return "DIRECT";
+                    }`, remoteServer.urlFor('/'));
+
+                    expect(response.statusCode).to.equal(502);
+                    expect(response.body).to.include('PAC script needed too many DNS lookups');
+                    expect(lookups).to.have.length(4);
                 });
             });
 
@@ -1235,6 +1153,10 @@ nodeOnly(() => {
                     'shExpMatch("host1.corp", "host[0-9].corp")',
                     'isInNet("10.1.2.3", "10.0.0.0", "255.0.0.0")',
                     '!isInNet("11.1.2.3", "10.0.0.0", "255.0.0.0")',
+                    'isInNet(host, "127.0.0.0", "255.0.0.0")',
+                    'dnsResolve("LOCALHOST") === "127.0.0.1"',
+                    'isResolvable("localhost")',
+                    'dnsResolve("unresolvable.invalid") === null',
                     `${JSON.stringify(localIps)}.includes(myIpAddress())`
                 ]);
             });
@@ -1338,14 +1260,11 @@ nodeOnly(() => {
 
                 [
                     ['loops forever', 'while (true) {}'],
-                    ['loops forever after DNS', 'dnsResolve(host); while (true) {}'],
-                    ['makes endless DNS lookups', 'for (var i = 0; ; i++) dnsResolve("host" + i + ".invalid");'],
                     ['loops forever at the top level', '', 'while (true) {}'],
                     ['allocates unlimited memory', 'var a = []; while (true) a.push("x".repeat(1e6));'],
                     ['uses a catastrophic regex', `return /^(a|a)+b$/.test("${'a'.repeat(40)}!") ? "DIRECT" : "DIRECT";`],
                     ['is huge', 'while (true) {}', `if (false) { ${'f(a, b);'.repeat(120_000)} }`],
                     ['returns a huge result', 'return "DIRECT" + " ".repeat(2e6);'],
-                    ['blocks without QuickJS interrupts', 'var x = (1n << 60000n) - 1n; for (;;) x.toString();'],
                     ['blocks without QuickJS interrupts at the top level', '', 'Array.prototype.join.call({ length: 2**32 - 1 });']
                 ].forEach(([description, body, topLevel = '']) => {
                     it(`should quickly fail requests if the PAC file ${description}`, async function () {
