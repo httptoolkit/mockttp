@@ -22,7 +22,7 @@ import { isIP, isLocalhostAddress, normalizeIP } from '../util/ip-utils';
 import { CachedDns, dnsLookup, DnsLookupFunction } from '../util/dns';
 import { isMockttpBody, encodeBodyBuffer } from '../util/request-utils';
 import { areFFDHECurvesSupported } from '../util/openssl-compat';
-import { findRawHeaderIndex, getHeaderValue } from '../util/header-utils';
+import { findRawHeaderIndex, getHeaderValue, objectHeadersToRaw } from '../util/header-utils';
 import {
     buildAbsoluteUrl,
     formatHostAndPort,
@@ -532,19 +532,34 @@ export function getRequestContentLengthAfterModification(
 
 // When modifying responses, we ensure you always have correct framing, but in a slightly more
 // relaxed way than for requests: we allow no framing and HEAD responses, we just block invalid values.
+// Returns the content-length to set, null if it must be removed, or undefined to leave it as is.
+// The body is undefined if it's not known (e.g. it's still streaming), so only the status can be checked.
 export function getResponseContentLengthAfterModification(
-    body: string | Uint8Array | Buffer,
+    body: string | Uint8Array | Buffer | undefined,
     originalHeaders: Headers | RawHeaders,
     replacementHeaders: Headers | RawHeaders | undefined,
     context: {
-        httpMethod: string
+        httpMethod: string,
+        statusCode: number
     }
-): string | undefined {
+): string | null | undefined {
+    const replacementRawHeaders = replacementHeaders && !Array.isArray(replacementHeaders)
+        ? objectHeadersToRaw(replacementHeaders) // Rule-provided header names may use any case
+        : replacementHeaders;
+    const resultingHeaders = replacementRawHeaders || originalHeaders;
+
+    // 204 responses must not have a content-length at all (HTTP/2 clients reject the response):
+    if (context.statusCode === 204) {
+        return getHeaderValue(resultingHeaders, 'content-length') === undefined
+            ? undefined
+            : null;
+    }
+
     // For HEAD requests etc, you can set an arbitrary content-length header regardless
     // of the empty body, so we don't bother checking anything.
     if (context.httpMethod === 'HEAD') return undefined;
 
-    const resultingHeaders = replacementHeaders || originalHeaders;
+    if (body === undefined) return undefined;
 
     if (getHeaderValue(resultingHeaders, 'transfer-encoding')?.includes('chunked')) {
         return undefined; // No content-length header games needed

@@ -116,6 +116,27 @@ export const writeHead = (
     }
 };
 
+/**
+ * End a response whose head was written by writeHead. Ending with the head (over HTTP/2, a
+ * HEADERS frame with END_STREAM) is a framing choice, separate from whether the body is empty:
+ * an empty body that the sender framed as a body keeps its DATA frame, and any trailers.
+ */
+export const endResponse = (
+    response: OngoingResponse,
+    body: string | Uint8Array | undefined,
+    options: { endsWithHead: boolean }
+) => {
+    if (options.endsWithHead) {
+        response.end();
+        return;
+    }
+
+    // HTTP/2 sends a head with END_STREAM if end() sends it with nothing written, dropping any
+    // trailers, so it must be sent first:
+    if (isHttp2(response)) response.flushHeaders();
+    response.end(body ?? '');
+};
+
 export function isHttp2(
     message: | http.IncomingMessage
              | http.ServerResponse

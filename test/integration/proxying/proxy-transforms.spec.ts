@@ -800,6 +800,22 @@ nodeOnly(() => {
                 });
             });
 
+            it("drops the content-length when replacing the response status with a 204", async () => {
+                await server.forAnyRequest().thenPassThrough({
+                    transformResponse: {
+                        replaceStatus: 204
+                    }
+                });
+
+                let response = await request.post(remoteServerHttpUrl, {
+                    resolveWithFullResponse: true
+                });
+
+                expect(response.statusCode).to.equal(204);
+                expect(response.headers['content-length']).to.equal(undefined);
+                expect(response.body).to.equal('');
+            });
+
             describe("headers", () => {
 
                 it("can add extra headers", async () => {

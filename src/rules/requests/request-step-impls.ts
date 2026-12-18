@@ -27,6 +27,7 @@ import {
     buildBodyReader,
     isHttp2,
     writeHead,
+    endResponse,
     encodeBodyBuffer,
     waitForCompletedResponse
 } from '../../util/request-utils';
@@ -179,18 +180,14 @@ export class FixedResponseStepImpl extends FixedResponseStep {
         if (this.headers) dropDefaultHeaders(response);
         writeHead(response, this.status, this.statusMessage, this.headers);
 
-        if (isSerializedBuffer(this.data)) {
-            this.data = Buffer.from(this.data as any);
-        }
+        const data = isSerializedBuffer(this.data)
+            ? (this.data = Buffer.from(this.data.data))
+            : this.data;
 
-        if (this.trailers) {
-            // As for callbacks: due to a Node bug, auto-flush on end() drops trailers silently,
-            // which it would do here when there's no body.
-            response.flushHeaders();
-            response.addTrailers(this.trailers);
-        }
+        const trailers = _.isEmpty(this.trailers) ? undefined : this.trailers;
+        if (trailers) response.addTrailers(trailers);
 
-        response.end(this.data?.length ? this.data : undefined);
+        endResponse(response, data, { endsWithHead: !data?.length && !trailers });
     }
 }
 
@@ -230,15 +227,12 @@ async function writeResponseFromCallback(
         result.headers
     );
 
-    if (result.trailers) {
-        // Due to a Node bug, we have to flush headers before we add trailers - auto-flush
-        // on end() drops trailers silently.
-        response.flushHeaders();
-        response.addTrailers(result.trailers);
-    }
+    const trailers = _.isEmpty(result.trailers) ? undefined : result.trailers;
+    if (trailers) response.addTrailers(trailers);
 
-    // An empty body is no body, so over HTTP/2 the headers end the stream, as for fixed responses:
-    response.end(result.rawBody?.length ? result.rawBody : undefined);
+    endResponse(response, result.rawBody, {
+        endsWithHead: !result.rawBody?.length && !trailers
+    });
 }
 
 export class CallbackStepImpl extends CallbackStep {
@@ -399,7 +393,7 @@ export class FileStepImpl extends FileStep {
         if (this.headers) dropDefaultHeaders(response);
 
         writeHead(response, this.status, this.statusMessage, this.headers);
-        response.end(fileContents);
+        endResponse(response, fileContents, { endsWithHead: fileContents.length === 0 });
     }
 }
 
@@ -1043,26 +1037,29 @@ export class PassThroughStepImpl extends PassThroughStep {
                         }
                     }
 
-                    if (resBodyOverride) { // Can't check framing without body changes, since we won't have the body yet
+                    if (resBodyOverride) {
                         // In the above cases, the overriding data is assumed to always be in decoded form,
                         // so we re-encode the body to match the resulting content-encoding header:
                         resBodyOverride = await encodeBodyBuffer(
                             resBodyOverride,
                             serverRawHeaders
                         );
+                    }
 
+                    // Without body changes, we won't have the body yet, so only the status can be checked:
+                    if (resBodyOverride || replaceStatus || updateHeaders || replaceHeaders) {
                         const updatedCLHeader = getResponseContentLengthAfterModification(
                             resBodyOverride,
                             serverRes.headers,
                             (updateHeaders && getHeaderValue(updateHeaders, 'content-length') !== undefined)
                                 ? serverRawHeaders // Iff you replaced the content length
                                 : replaceHeaders,
-                            { httpMethod: method }
+                            { httpMethod: method, statusCode: serverStatusCode }
                         );
 
                         if (updatedCLHeader !== undefined) {
                             serverRawHeaders = updateRawHeaders(serverRawHeaders, {
-                                'content-length': updatedCLHeader
+                                'content-length': updatedCLHeader ?? undefined
                             });
                         }
                     }
@@ -1136,15 +1133,19 @@ export class PassThroughStepImpl extends PassThroughStep {
 
                     resBodyOverride = await buildOverriddenBody(modifiedRes, serverHeaders);
 
-                    if (resBodyOverride || modifiedRes?.headers) {
+                    if (resBodyOverride || modifiedRes?.headers || modifiedRes?.statusCode) {
                         const updatedContentLength = getResponseContentLengthAfterModification(
                             resBodyOverride || originalBody,
                             serverRes.headers,
                             modifiedRes?.headers,
-                            { httpMethod: method }
+                            { httpMethod: method, statusCode: serverStatusCode }
                         );
 
-                        if (updatedContentLength !== undefined) {
+                        if (updatedContentLength === null) {
+                            for (const key of Object.keys(serverHeaders)) {
+                                if (key.toLowerCase() === 'content-length') delete serverHeaders[key];
+                            }
+                        } else if (updatedContentLength !== undefined) {
                             serverHeaders['content-length'] = updatedContentLength;
                         }
                     }
@@ -1169,36 +1170,26 @@ export class PassThroughStepImpl extends PassThroughStep {
                         })
                 );
 
-                if (resBodyOverride) {
-                    // Return the override data to the client:
-                    clientRes.end(resBodyOverride);
-
-                    // Dump the real response data, in case that body wasn't read yet:
-                    serverRes.body.resume();
-                    resolve();
-                } else if (originalBody) {
-                    // If the original body was read, and not overridden, then send it
-                    // onward directly. If it was empty, the head alone ends the response (over
-                    // HTTP/2, a single HEADERS frame with END_STREAM) - unless trailers follow,
-                    // which ending with no data would drop:
-                    clientRes.end(originalBody.length || serverRes.getRawTrailers().length
-                        ? originalBody
-                        : undefined
-                    );
-                    resolve();
-                } else if (serverRes.endedWithHead || (isH2Downstream && (
-                    serverRes.statusCode === 204 ||
-                    serverRes.statusCode === 205 ||
-                    serverRes.statusCode === 304 ||
+                // We end with the head if the upstream did, unless a rule replaced the body. Node's HTTP/2
+                // implementation also auto-ends responses that can't have a body. We need to mirror
+                // this, or we end up with a confusing race condition where the client is done (and can
+                // even close the connection) while the server response is still pending.
+                // https://github.com/nodejs/node/blob/f6f8eb7c/lib/internal/http2/core.js#L2976-L2985
+                const endsWithHead = (resBodyOverride
+                    // Trailers are only known here if the body was read, but then they're forwarded already:
+                    ? resBodyOverride.length === 0 && serverRes.getRawTrailers().length === 0
+                    : serverRes.endedWithHead
+                ) || (isH2Downstream && (
+                    serverStatusCode === 204 ||
+                    serverStatusCode === 205 ||
+                    serverStatusCode === 304 ||
                     method === 'HEAD'
-                ))) {
-                    // If the upstream response ended with its head, so does ours. Node's HTTP/2
-                    // implementation also auto-ends the downstream request when it can't have a body.
-                    // We need to mirror this, or we end up with a confusing race condition where the
-                    // client is done (and can even close the connection) while the server response
-                    // is still technically pending.
-                    // https://github.com/nodejs/node/blob/f6f8eb7c/lib/internal/http2/core.js#L2976-L2985
-                    clientRes.end();
+                ));
+
+                const knownBody = resBodyOverride ?? originalBody;
+                if (knownBody || endsWithHead) {
+                    endResponse(clientRes, knownBody, { endsWithHead });
+                    // Dump the real response data, in case that body wasn't read yet:
                     serverRes.body.resume();
                     resolve();
                 } else {

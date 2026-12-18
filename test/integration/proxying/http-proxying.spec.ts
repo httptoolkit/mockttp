@@ -1268,6 +1268,22 @@ nodeOnly(() => {
                 expect(response.statusMessage).to.equal('muy bien');
             });
 
+            it("should drop the content-length when rewriting a response's status to 204", async () => {
+                await remoteServer.forGet('/').thenReply(200, 'original text', {
+                    "content-length": "13"
+                });
+                await server.forGet(remoteServer.urlFor("/")).thenPassThrough({
+                    beforeResponse: () => ({ statusCode: 204 })
+                });
+
+                let response = await request.get(remoteServer.urlFor("/"), {
+                    resolveWithFullResponse: true
+                });
+                expect(response.statusCode).to.equal(204);
+                expect(response.headers['content-length']).to.equal(undefined);
+                expect(response.body).to.equal('');
+            });
+
             it("should be able to rewrite a response's headers", async () => {
                 await remoteServer.forGet('/').thenReply(200, '', {
                     'x-header': 'original'
