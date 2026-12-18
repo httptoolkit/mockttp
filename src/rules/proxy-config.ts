@@ -105,10 +105,37 @@ export const matchesNoProxy = (hostname: string, portNum: number, noProxyValues:
     if (!noProxyValues || noProxyValues.length === 0) return false; // Skip everything in the common case.
 
     const port = portNum.toString();
-    const hostParts = hostname.split('.').reverse();
+    const normalizedHostname = hostname.startsWith('[') && hostname.endsWith(']')
+        ? hostname.slice(1, -1)
+        : hostname;
+    const hostParts = normalizedHostname.split('.').reverse();
 
     return noProxyValues.some((noProxy) => {
-        const [noProxyHost, noProxyPort] = noProxy.split(':') as [string, string | undefined];
+        const trimmed = noProxy.trim();
+        if (!trimmed) return false;
+
+        let noProxyHost: string;
+        let noProxyPort: string | undefined;
+
+        if (trimmed.startsWith('[')) {
+            const closeBracket = trimmed.indexOf(']');
+            if (closeBracket === -1) return false;
+
+            noProxyHost = trimmed.slice(1, closeBracket);
+            const rest = trimmed.slice(closeBracket + 1);
+            if (rest.startsWith(':')) {
+                noProxyPort = rest.slice(1);
+            } else if (rest !== '') {
+                return false;
+            }
+        } else if (trimmed.indexOf(':') !== trimmed.lastIndexOf(':')) {
+            // Unbracketed IPv6 literal (contains multiple colons, no port)
+            noProxyHost = trimmed;
+        } else {
+            [noProxyHost, noProxyPort] = trimmed.split(':') as [string, string | undefined];
+        }
+
+        if (!noProxyHost) return false;
 
         let noProxyParts = noProxyHost.split('.').reverse();
         const lastPart = noProxyParts[noProxyParts.length - 1];
