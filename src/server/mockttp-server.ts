@@ -1294,9 +1294,6 @@ ${await this.suggestRule(request)}`
         error: Error & { code?: string, errno?: number, badRequest?: ExtendedRawRequest },
         session: http2.Http2Session
     ) {
-        // Unlike with HTTP/1.1, we have no control of the actual handling of
-        // the error here, so this is just a matter of announcing the error to subscribers.
-
         const socket = session.initialSocket;
         const isTLS = socket instanceof tls.TLSSocket;
 
@@ -1306,18 +1303,46 @@ ${await this.suggestRule(request)}`
             ? pairFlatRawHeaders(error.badRequest?.rawHeaders as string[])
             : error.badRequest?.rawHeaders as RawHeaders | undefined;
 
+        const id = crypto.randomUUID();
+        const tags = [
+            `client-error:${error.code || 'UNKNOWN'}`,
+            ...(isBadPreface ? ['client-error:bad-preface'] : []),
+            ...getSocketMetadataTags(socket?.[SocketMetadata])
+        ];
         const timingEvents = buildSocketErrorRequestTimings(socket);
-        timingEvents.abortedTimestamp = now();
+
+        // Individual invalid requests are rejected, like HTTP/1. Other errors affect the whole
+        // session, which Node handles itself, so we just report them.
+        const stream = error.badRequest instanceof http2.Http2ServerRequest
+            ? error.badRequest.stream
+            : undefined;
+
+        let response: ClientError['response'] = 'aborted';
+        if (stream && !stream.destroyed && !stream.headersSent) {
+            stream.respond({ ':status': 400 }, { endStream: true });
+            timingEvents.headersSentTimestamp = timingEvents.responseSentTimestamp = now();
+            response = {
+                id,
+                tags,
+                timingEvents,
+                statusCode: 400,
+                statusMessage: '', // H2 has no status messages
+                headers: {},
+                rawHeaders: [],
+                trailers: {},
+                rawTrailers: [],
+                body: buildBodyReader(Buffer.from([]), {})
+            };
+        } else {
+            stream?.close(http2.constants.NGHTTP2_PROTOCOL_ERROR);
+            timingEvents.abortedTimestamp = now();
+        }
 
         this.announceClientErrorAsync(this.eventEmitter, session.initialSocket, {
             errorCode: error.code,
             request: {
-                id: crypto.randomUUID(),
-                tags: [
-                    `client-error:${error.code || 'UNKNOWN'}`,
-                    ...(isBadPreface ? ['client-error:bad-preface'] : []),
-                    ...getSocketMetadataTags(socket?.[SocketMetadata])
-                ],
+                id,
+                tags,
                 httpVersion: error.badRequest?.httpVersion ?? '2',
                 timingEvents,
 
@@ -1331,7 +1356,7 @@ ${await this.suggestRule(request)}`
                 rawHeaders: rawHeaders || [],
                 destination: error.badRequest?.destination
             },
-            response: 'aborted' // These h2 errors get no app-level response, just a shutdown.
+            response
         });
     }
 

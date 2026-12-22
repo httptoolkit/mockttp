@@ -1,3 +1,4 @@
+import * as http2 from 'http2';
 import _ from 'lodash';
 
 import { getLocal, CompletedResponse, ClientError } from "../../..";
@@ -330,6 +331,33 @@ describe("Client error subscription", () => {
                 ]);
                 expect(error.request.url).to.equal('https://localhost/');
                 expect(error.response).to.equal('aborted');
+            });
+
+            it("should reject & report HTTP/2 requests that can't be processed", async () => {
+                await server.forGet('/').thenReply(200, "HTTP2 response!");
+
+                const errorPromise = getDeferred<ClientError>();
+                await server.on('client-error', (e) => errorPromise.resolve(e));
+
+                const session = http2.connect(server.url);
+                try {
+                    // Node accepts this, but it's not a valid URL:
+                    const request = session.request({ ':path': '/', ':authority': 'example.com:99999' });
+                    const responseHeaders = await new Promise<http2.IncomingHttpHeaders>((resolve, reject) =>
+                        request.on('response', resolve).on('error', reject)
+                    );
+                    expect(responseHeaders[':status']).to.equal(400);
+                } finally {
+                    session.close();
+                }
+
+                const error = await errorPromise;
+                expect(error.errorCode).to.equal('ERR_INVALID_URL');
+                expect(error.request.tags).to.deep.equal(['client-error:ERR_INVALID_URL']);
+
+                const response = error.response as CompletedResponse;
+                expect(response.statusCode).to.equal(400);
+                expect(await response.body.getText()).to.equal('');
             });
 
             describe("when proxying", () => {
