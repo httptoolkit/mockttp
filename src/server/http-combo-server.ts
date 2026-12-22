@@ -19,7 +19,7 @@ import {
 import { URLPattern } from "urlpattern-polyfill";
 
 import { Destination, TlsHandshakeFailure } from '../types';
-import { CAOptions, getCA } from '../util/certificates';
+import { CAOptions, GeneratedCertificate, getCA } from '../util/certificates';
 import { LruCache } from '../util/lru-cache';
 import { shouldPassThrough } from '../util/server-utils';
 import { formatHostAndPort, getDestination, splitHostAndPortLeniently } from '../util/url';
@@ -175,6 +175,24 @@ export async function createComboServer(options: ComboServerOptions): Promise<Co
         options.tlsPassthroughListener
     );
 
+    // Clients send no SNI for IP addresses, so connections tunnelled to an IP get a server whose
+    // default certificate is for that IP:
+    const ipTlsServers = new WeakMap<tls.Server, (ip: string) => Promise<tls.Server>>();
+
+    const getUnnamedTunnelIp = (socket: net.Socket) => {
+        // Only for parsed hellos without SNI, as anything else uses SNI or will fail anyway:
+        if (!socket[TlsMetadata] || socket[TlsMetadata].sniHostname || !socket[LastTunnelAddress]) {
+            return undefined;
+        }
+
+        try {
+            const { hostname } = getDestination('https', socket[LastTunnelAddress]);
+            return net.isIP(hostname) ? hostname : undefined;
+        } catch {
+            return undefined; // Unparseable tunnel addresses get the default certificate
+        }
+    };
+
     const createTlsServer = async (httpsOptions: MockttpHttpsOptions) => {
         const ca = await getCA(httpsOptions);
         const defaultCert = await ca.generateCertificate(httpsOptions.defaultDomain ?? 'localhost');
@@ -243,39 +261,66 @@ export async function createComboServer(options: ComboServerOptions): Promise<Co
             return entry.context;
         };
 
-        const tlsServer = tls.createServer({
-            key: defaultCert.key,
-            cert: defaultCert.cert,
-            ca: [defaultCert.ca],
-            ...ALPNOption,
-            ...(httpsOptions.tlsServerOptions || {}),
-            SNICallback: (domain: string, cb: Function) => {
-                if (options.debug) console.log(`Generating certificate for ${domain}`);
+        const buildTlsServer = (defaultCert: GeneratedCertificate) => {
+            const tlsServer = tls.createServer({
+                key: defaultCert.key,
+                cert: defaultCert.cert,
+                ca: [defaultCert.ca],
+                ...ALPNOption,
+                ...(httpsOptions.tlsServerOptions || {}),
+                SNICallback: (domain: string, cb: Function) => {
+                    if (options.debug) console.log(`Generating certificate for ${domain}`);
 
-                const result = getSecureContext(domain);
+                    const result = getSecureContext(domain);
 
-                if (result instanceof Promise) {
-                    result.then((context) => cb(null, context), (error) => {
-                        console.error('Cert generation error', error);
-                        cb(error);
-                    });
-                } else {
-                    cb(null, result);
+                    if (result instanceof Promise) {
+                        result.then((context) => cb(null, context), (error) => {
+                            console.error('Cert generation error', error);
+                            cb(error);
+                        });
+                    } else {
+                        cb(null, result);
+                    }
                 }
-            }
-        });
-
-        if (options.keyLogStream) {
-            tlsServer.on('keylog', (line: string) => {
-                options.keyLogStream?.write(line);
             });
-        }
 
-        tlsServer.on('secureConnection', (socket: tls.TLSSocket) => {
-            tlsDispatcher.emit('secureConnection', socket);
-        });
-        tlsServer.on('tlsClientError', (error: Error, socket: tls.TLSSocket) => {
-            tlsDispatcher.emit('tlsClientError', error, socket);
+            if (options.keyLogStream) {
+                tlsServer.on('keylog', (line: string) => {
+                    options.keyLogStream?.write(line);
+                });
+            }
+
+            tlsServer.on('secureConnection', (socket: tls.TLSSocket) => {
+                tlsDispatcher.emit('secureConnection', socket);
+            });
+            tlsServer.on('tlsClientError', (error: Error, socket: tls.TLSSocket) => {
+                tlsDispatcher.emit('tlsClientError', error, socket);
+            });
+
+            return tlsServer;
+        };
+
+        const tlsServer = buildTlsServer(defaultCert);
+
+        type IpServerEntry = { server: Promise<tls.Server>, refreshAt: number };
+        const serversByIp = new LruCache<string, IpServerEntry>(100);
+        ipTlsServers.set(tlsServer, (ip: string) => {
+            const cached = serversByIp.get(ip);
+            if (cached && cached.refreshAt > Date.now()) return cached.server;
+
+            const entry: IpServerEntry = {
+                refreshAt: Date.now() + PENDING_CERT_TIMEOUT_MS,
+                server: ca.generateCertificate(ip).then((generatedCert) => {
+                    entry.refreshAt = generatedCert.expiresAt.getTime() - CERT_EXPIRY_BUFFER_MS;
+                    return buildTlsServer(generatedCert);
+                }, (error) => {
+                    // Don't cache failures, so later connections can retry immediately
+                    if (serversByIp.get(ip) === entry) serversByIp.delete(ip);
+                    throw error;
+                })
+            };
+            serversByIp.set(ip, entry);
+            return entry.server;
         });
 
         return tlsServer;
@@ -293,7 +338,20 @@ export async function createComboServer(options: ComboServerOptions): Promise<Co
         }
 
         const passedThrough = await analyzeTls(socket);
-        if (!passedThrough) caTlsServer.emit('connection', socket);
+        if (passedThrough) return;
+
+        const tunnelIp = getUnnamedTunnelIp(socket);
+        if (tunnelIp) {
+            try {
+                const ipTlsServer = await ipTlsServers.get(caTlsServer)!(tunnelIp);
+                ipTlsServer.emit('connection', socket);
+            } catch (e) {
+                console.error('Cert generation error', e);
+                socket.destroy();
+            }
+        } else {
+            caTlsServer.emit('connection', socket);
+        }
     });
 
     if (options.socks) {
