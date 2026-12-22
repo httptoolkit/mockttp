@@ -1255,7 +1255,7 @@ nodeOnly(() => {
                     const results = [
                         'undefined',
                         '" ; "',
-                        '"PROXY invalid-proxy.invalid:8080; SOCKS invalid-proxy.invalid:1080"',
+                        '"PROXY 127.0.0.1:1; SOCKS 127.0.0.1:1"',
                         `"PROXY secret-user:secret-password@${url.parse(intermediateProxy.url).host}"`,
                         '(function () { throw new Error("secret-error"); })()'
                     ];
