@@ -210,6 +210,21 @@ export async function openRawSocket(server: Mockttp) {
     });
 }
 
+// Opens an HTTP/1 CONNECT tunnel through the server, resolving once the tunnel is accepted:
+export async function openConnectTunnel(server: Mockttp, target: string) {
+    return new Promise<net.Socket>((resolve, reject) => {
+        http.request({
+            host: '127.0.0.1',
+            port: server.port,
+            method: 'CONNECT',
+            path: target
+        }).on('connect', (response: http.IncomingMessage, socket: net.Socket) => {
+            if (response.statusCode === 200) resolve(socket);
+            else reject(new Error(`CONNECT to ${target} failed with ${response.statusCode}`));
+        }).on('error', reject).end();
+    });
+}
+
 export async function sendRawRequest(target: Mockttp | net.Socket, requestContent: string, options: {
     end?: boolean
 } = {}): Promise<string> {

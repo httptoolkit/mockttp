@@ -11,7 +11,7 @@ import {
     expect,
     nodeOnly,
     delay,
-    openRawSocket,
+    openConnectTunnel,
     openRawTlsSocket,
     http2ProxyRequest,
     getHttp2Response
@@ -242,14 +242,7 @@ describe("When configured for HTTPS", () => {
             });
 
             it("bypasses Mockttp for TLS connections inside matching HTTP/1 CONNECT tunnel", async () => {
-                const tunnel = await openRawSocket(server);
-
-                tunnel.write('CONNECT ip-api.com:443 HTTP/1.1\r\n\r\n');
-
-                await delay(50);
-
-                const result = tunnel.read();
-                expect(result.toString()).to.equal('HTTP/1.1 200 OK\r\n\r\n');
+                const tunnel = await openConnectTunnel(server, 'ip-api.com:443');
 
                 const tlsSocket = await openRawTlsSocket(tunnel, {
                     host: 'ip-api.com',
@@ -262,13 +255,7 @@ describe("When configured for HTTPS", () => {
             });
 
             it("still handles matching CONNECT-tunnelled plain-HTTP requests", async () => {
-                const tunnel = await openRawSocket(server);
-
-                tunnel.write('CONNECT example.testserver.host:80 HTTP/1.1\r\n\r\n');
-
-                await delay(50);
-                const result = tunnel.read();
-                expect(result.toString()).to.equal('HTTP/1.1 200 OK\r\n\r\n');
+                const tunnel = await openConnectTunnel(server, 'example.testserver.host:80');
 
                 const response: http.IncomingMessage = await new Promise((resolve) =>
                     http.get({
