@@ -115,17 +115,19 @@ export class HostMatcher extends Serializable implements RequestMatcher {
 
     matches(request: OngoingRequest) {
         const parsedUrl = new URL(request.url);
+        // URL lowercases the host, so we need to do the same to compare against it
+        const host = this.host.toLowerCase();
 
         if (
-            (this.host.endsWith(':80') && request.protocol === 'http') ||
-            (this.host.endsWith(':443') && request.protocol === 'https')
+            (host.endsWith(':80') && ['http', 'ws'].includes(request.protocol)) ||
+            (host.endsWith(':443') && ['https', 'wss'].includes(request.protocol))
         ) {
             // On default ports, our URL normalization erases an explicit port, so that a
             // :80 here will never match anything. This handles that case: if you send HTTP
             // traffic on port 80 then the port is blank, but it should match for 'hostname:80'.
-            return parsedUrl.hostname === this.host.split(':')[0] && parsedUrl.port === '';
+            return parsedUrl.hostname === host.split(':')[0] && parsedUrl.port === '';
         } else {
-            return parsedUrl.host === this.host;
+            return parsedUrl.host === host;
         }
     }
 
@@ -154,7 +156,7 @@ export class HostnameMatcher extends Serializable implements RequestMatcher {
     }
 
     matches(request: OngoingRequest) {
-        return new URL(request.url).hostname === this.hostname;
+        return new URL(request.url).hostname === this.hostname.toLowerCase();
     }
 
     explain() {
@@ -176,8 +178,8 @@ export class PortMatcher extends Serializable implements RequestMatcher {
         const parsedUrl = new URL(request.url);
 
         if (
-            (this.port === '80' && request.protocol === 'http') ||
-            (this.port === '443' && request.protocol === 'https')
+            (this.port === '80' && ['http', 'ws'].includes(request.protocol)) ||
+            (this.port === '443' && ['https', 'wss'].includes(request.protocol))
         ) {
             // The port is erased during our URL preprocessing if it's the default,
             // so for those cases we have to match that separately:
