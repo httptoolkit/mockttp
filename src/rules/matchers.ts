@@ -13,6 +13,8 @@ import {
     getUrlWithoutProtocol,
     getUrlSearch,
     normalizeUrl,
+    normalizeHost,
+    getEffectivePort,
     parseQueryString
 } from '../util/url';
 import { extractMultipartBoundary, waitForCompletedRequest } from '../util/request-utils';
@@ -114,19 +116,8 @@ export class HostMatcher extends Serializable implements RequestMatcher {
     }
 
     matches(request: OngoingRequest) {
-        const parsedUrl = new URL(request.url);
-
-        if (
-            (this.host.endsWith(':80') && request.protocol === 'http') ||
-            (this.host.endsWith(':443') && request.protocol === 'https')
-        ) {
-            // On default ports, our URL normalization erases an explicit port, so that a
-            // :80 here will never match anything. This handles that case: if you send HTTP
-            // traffic on port 80 then the port is blank, but it should match for 'hostname:80'.
-            return parsedUrl.hostname === this.host.split(':')[0] && parsedUrl.port === '';
-        } else {
-            return parsedUrl.host === this.host;
-        }
+        const { protocol, host } = new URL(request.url);
+        return host === normalizeHost(protocol, this.host.toLowerCase());
     }
 
     explain() {
@@ -154,7 +145,7 @@ export class HostnameMatcher extends Serializable implements RequestMatcher {
     }
 
     matches(request: OngoingRequest) {
-        return new URL(request.url).hostname === this.hostname;
+        return new URL(request.url).hostname === this.hostname.toLowerCase();
     }
 
     explain() {
@@ -173,18 +164,7 @@ export class PortMatcher extends Serializable implements RequestMatcher {
     }
 
     matches(request: OngoingRequest) {
-        const parsedUrl = new URL(request.url);
-
-        if (
-            (this.port === '80' && request.protocol === 'http') ||
-            (this.port === '443' && request.protocol === 'https')
-        ) {
-            // The port is erased during our URL preprocessing if it's the default,
-            // so for those cases we have to match that separately:
-            return parsedUrl.port === '';
-        } else {
-            return new URL(request.url).port === this.port;
-        }
+        return getEffectivePort(new URL(request.url)).toString() === this.port;
     }
 
     explain() {
