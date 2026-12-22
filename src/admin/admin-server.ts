@@ -159,6 +159,7 @@ export class AdminServer<Plugins extends { [key: string]: AdminPlugin<any, any> 
     private corsMiddleware: connect.NextHandleFunction;
     private strictOrigin: boolean;
     private hasConfiguredOrigin: boolean;
+    private allowPrivateNetworkAccess: boolean;
     private webSocketKeepAlive: number | undefined;
     private ruleParams: RuleParameters;
 
@@ -186,20 +187,7 @@ export class AdminServer<Plugins extends { [key: string]: AdminPlugin<any, any> 
         this.ruleParams = options.ruleParameters || {};
         this.adminPlugins = options.adminPlugins || {} as PluginConstructorMap<Plugins>;
 
-        if (options.corsOptions?.allowPrivateNetworkAccess) {
-            // Allow web pages on non-local URLs (testsite.example.com, not localhost) to
-            // send requests to this admin server too. Without this, those requests will
-            // fail after rejected preflights in recent Chrome (from ~v102, ish? Unclear).
-            // This is combined with the origin restrictions that may be set, so only
-            // accepted origins will be allowed to make these requests.
-            this.app.use((req, res, next) => {
-                if (req.headers["access-control-request-private-network"]) {
-                    res.setHeader("access-control-allow-private-network", "true");
-                }
-                next();
-            });
-        }
-
+        this.allowPrivateNetworkAccess = !!options.corsOptions?.allowPrivateNetworkAccess;
         this.corsMiddleware = cors(options.corsOptions);
         const configuredOrigin = options.corsOptions?.origin;
         this.hasConfiguredOrigin = configuredOrigin !== undefined;
@@ -413,6 +401,16 @@ export class AdminServer<Plugins extends { [key: string]: AdminPlugin<any, any> 
     // matches (so origin must specified in the request). Otherwise, we allow either actual matches
     // or other cases as long as we know they're not from the public web.
     private async isOriginAllowed(req: http.IncomingMessage, res: http.ServerResponse) {
+        const isPublicOrigin = isPublicWebOrigin(req.headers.origin);
+        // Rejected before CORS runs, so preflights from these origins are rejected too:
+        if (isPublicOrigin && !this.hasConfiguredOrigin) return false;
+
+        if (this.allowPrivateNetworkAccess && req.headers['access-control-request-private-network']) {
+            // Lets pages on less private origins (e.g. allowed public sites) through browsers'
+            // Private Network Access preflights, which they need to send requests here.
+            res.setHeader('access-control-allow-private-network', 'true');
+        }
+
         let corsError: unknown;
         try {
             corsError = await new Promise((resolve) => this.corsMiddleware(req, res, resolve));
@@ -423,8 +421,7 @@ export class AdminServer<Plugins extends { [key: string]: AdminPlugin<any, any> 
 
         if (corsError) return false;
         if (this.strictOrigin) return hasAllowedOrigin(req, res);
-        return !isPublicWebOrigin(req.headers.origin) ||
-            (this.hasConfiguredOrigin && hasAllowedOrigin(req, res));
+        return !isPublicOrigin || hasAllowedOrigin(req, res);
     }
 
     private logOriginRejection(origin: string | undefined) {

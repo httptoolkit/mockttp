@@ -931,6 +931,62 @@ nodeOnly(() => {
             });
         });
 
+        describe("handling CORS preflights", () => {
+            const preflight = (origin: string) => request({
+                method: 'OPTIONS',
+                url: `${TEST_ADMIN_SERVER_URL}/start`,
+                headers: {
+                    origin,
+                    'access-control-request-method': 'POST',
+                    'access-control-request-private-network': 'true'
+                },
+                simple: false,
+                resolveWithFullResponse: true
+            });
+
+            ([
+                ['by default', {}],
+                ['allowing private network access', { allowPrivateNetworkAccess: true }]
+            ] as const).forEach(([description, corsOptions]) => {
+                describe(description, () => {
+                    const server = getAdminServer({ corsOptions });
+                    before(() => server.start(TEST_ADMIN_SERVER_PORT));
+                    after(() => server.stop());
+
+                    it("rejects preflights from public origins", async () => {
+                        const response = await preflight('https://example.com');
+                        expect(response.statusCode).to.equal(403);
+                        expect(response.headers['access-control-allow-origin']).to.equal(undefined);
+                        expect(response.headers['access-control-allow-private-network']).to.equal(undefined);
+                    });
+
+                    it("accepts preflights from local origins", async () => {
+                        const response = await preflight('http://localhost:8080');
+                        expect(response.statusCode).to.equal(204);
+                        expect(response.headers['access-control-allow-origin']).to.equal('*');
+                        expect(response.headers['access-control-allow-private-network']).to.equal(
+                            'allowPrivateNetworkAccess' in corsOptions ? 'true' : undefined
+                        );
+                    });
+                });
+            });
+
+            describe("allowing private network access from configured origins", () => {
+                const server = getAdminServer({
+                    corsOptions: { origin: ['https://example.com'], allowPrivateNetworkAccess: true }
+                });
+                before(() => server.start(TEST_ADMIN_SERVER_PORT));
+                after(() => server.stop());
+
+                it("accepts preflights from configured public origins", async () => {
+                    const response = await preflight('https://example.com');
+                    expect(response.statusCode).to.equal(204);
+                    expect(response.headers['access-control-allow-origin']).to.equal('https://example.com');
+                    expect(response.headers['access-control-allow-private-network']).to.equal('true');
+                });
+            });
+        });
+
         ([
             [
                 'a list of CORS origins configured',
