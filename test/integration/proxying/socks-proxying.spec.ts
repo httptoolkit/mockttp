@@ -40,9 +40,8 @@ function h1RequestOverSocket(
             ? tls.connect({
                 socket,
                 ...(options.noSNI
-                    // Without SNI we get Mockttp's default cert. Node verifies against 'host'
-                    // (not sent as SNI) and otherwise falls back to the socket's address.
-                    ? { host: 'localhost' }
+                    // Node verifies against 'host', but never sends an IP host as SNI:
+                    ? { host: parsedURL.hostname }
                     : { servername: parsedURL.hostname }
                 )
             })

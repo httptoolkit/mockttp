@@ -1,4 +1,5 @@
 import { Buffer } from 'buffer';
+import * as net from 'net';
 import * as fs from 'fs/promises';
 import { createPrivateKey, createHash } from 'crypto';
 
@@ -528,7 +529,7 @@ class CA {
         ));
 
         extensions.push(new x509.SubjectAlternativeNameExtension(
-            [{ type: "dns", value: domain }],
+            [{ type: net.isIP(domain) ? "ip" : "dns", value: domain }],
             false
         ));
 

@@ -8,7 +8,7 @@ import * as http2 from 'http2';
 const now = () => performance.now();
 import { makeDestroyable, DestroyableServer } from 'destroyable-server';
 import * as httpolyglot from '@httptoolkit/httpolyglot';
-import { CustomError, delay, MaybePromise, unreachableCheck } from '@httptoolkit/util';
+import { CustomError, delay, unreachableCheck } from '@httptoolkit/util';
 import {
     calculateJa3,
     calculateJa4,
@@ -19,7 +19,7 @@ import {
 import { URLPattern } from "urlpattern-polyfill";
 
 import { Destination, TlsHandshakeFailure } from '../types';
-import { CAOptions, getCA } from '../util/certificates';
+import { CAOptions, GeneratedCertificate, getCA } from '../util/certificates';
 import { LruCache } from '../util/lru-cache';
 import { shouldPassThrough } from '../util/server-utils';
 import { formatHostAndPort, getDestination, splitHostAndPortLeniently } from '../util/url';
@@ -35,7 +35,8 @@ import {
     InitialRemoteAddress,
     InitialRemotePort,
     SocketTimingInfo,
-    ListenerTlsServer,
+    ListenerTlsServers,
+    TlsServerLookup,
     LastTunnelAddress,
     LastHopEncrypted,
     TlsMetadata,
@@ -157,6 +158,10 @@ export type ComboServer = DestroyableServer<net.Server> & {
     createListener(caOptions?: CAOptions): Promise<DestroyableServer<net.Server>>;
 };
 
+// SNI names we'll generate certificates for: printable ASCII only (OpenSSL rejects other names
+// anyway, and real hostnames use punycode), within the maximum DNS name length.
+const VALID_SNI_HOSTNAME = /^[\x21-\x7e]{1,253}$/;
+
 // The low-level server that handles all the sockets & TLS. The server will correctly call the
 // given handler for both HTTP & HTTPS direct connections, or connections when used as an
 // either HTTP or HTTPS proxy, all on the same port.
@@ -175,9 +180,34 @@ export async function createComboServer(options: ComboServerOptions): Promise<Co
         options.tlsPassthroughListener
     );
 
-    const createTlsServer = async (httpsOptions: MockttpHttpsOptions) => {
+    /**
+     * Picks the name for a TLS connection's certificate, or undefined for the default. Clients
+     * send no SNI for IP addresses, so for tunnels to IPs we use the tunnel's IP instead.
+     */
+    const getCertificateName = (socket: net.Socket): string | undefined => {
+        const tlsMetadata = socket[TlsMetadata];
+        if (!tlsMetadata) return undefined; // Unparseable hello - nothing to go on
+
+        if (tlsMetadata.sniHostname) {
+            return VALID_SNI_HOSTNAME.test(tlsMetadata.sniHostname)
+                ? tlsMetadata.sniHostname
+                : undefined;
+        }
+
+        if (!socket[LastTunnelAddress]) return undefined;
+        try {
+            const { hostname } = getDestination('https', socket[LastTunnelAddress]);
+            return net.isIP(hostname) ? hostname : undefined;
+        } catch {
+            return undefined; // Unparseable tunnel addresses get the default certificate
+        }
+    };
+
+    // Each certificate gets its own TLS server, cached by name, so we choose the certificate for
+    // each connection ourselves from the parsed hello, rather than during the handshake.
+    const buildTlsServerLookup = async (httpsOptions: MockttpHttpsOptions): Promise<TlsServerLookup> => {
         const ca = await getCA(httpsOptions);
-        const defaultCert = await ca.generateCertificate(httpsOptions.defaultDomain ?? 'localhost');
+        const defaultDomain = httpsOptions.defaultDomain ?? 'localhost';
 
         const serverProtocolPreferences = options.http2 === true
             ? ['h2', 'http/1.1', 'http 1.1'] // 'http 1.1' is non-standard, but used by https-proxy-agent
@@ -206,94 +236,86 @@ export async function createComboServer(options: ComboServerOptions): Promise<Co
                 ALPNProtocols: serverProtocolPreferences
             }
 
-        // Cache secure contexts by domain with expiry tracking, with 1h buffer
+        const buildTlsServer = (cert: GeneratedCertificate) => {
+            const tlsServer = tls.createServer({
+                key: cert.key,
+                cert: cert.cert,
+                ca: [cert.ca],
+                ...ALPNOption,
+                ...(httpsOptions.tlsServerOptions || {})
+            });
+
+            if (options.keyLogStream) {
+                tlsServer.on('keylog', (line: string) => {
+                    options.keyLogStream?.write(line);
+                });
+            }
+
+            tlsServer.on('secureConnection', (socket: tls.TLSSocket) => {
+                tlsDispatcher.emit('secureConnection', socket);
+            });
+            tlsServer.on('tlsClientError', (error: Error, socket: tls.TLSSocket) => {
+                tlsDispatcher.emit('tlsClientError', error, socket);
+            });
+
+            return tlsServer;
+        };
+
+        // Servers are refreshed an hour before their certificate expires:
         const CERT_EXPIRY_BUFFER_MS = 60 * 60 * 1000;
         const PENDING_CERT_TIMEOUT_MS = 2 * 1000;
-        type SecureContextEntry = { context: MaybePromise<tls.SecureContext>, refreshAt: number };
-        const secureContextCache = new LruCache<string, SecureContextEntry>(1000);
+        type ServerEntry = { server: Promise<tls.Server>, refreshAt: number };
+        const serverCache = new LruCache<string, ServerEntry>(1000);
 
-        const getSecureContext = (domain: string): MaybePromise<tls.SecureContext> => {
-            const cached = secureContextCache.get(domain);
-            if (cached && cached.refreshAt > Date.now()) return cached.context;
+        const getTlsServer = (certificateName: string | undefined): Promise<tls.Server> => {
+            const name = certificateName ?? defaultDomain;
+            const cached = serverCache.get(name);
+            if (cached && cached.refreshAt > Date.now()) return cached.server;
 
-            const entry: SecureContextEntry = {
+            if (options.debug) console.log(`Generating certificate for ${name}`);
+
+            const entry: ServerEntry = {
                 refreshAt: Date.now() + PENDING_CERT_TIMEOUT_MS,
-                context: ca.generateCertificate(domain).then((generatedCert) => {
-                    const context = tls.createSecureContext({
-                        key: generatedCert.key,
-                        cert: generatedCert.cert,
-                        ca: generatedCert.ca
-                    });
-
-                    if (secureContextCache.get(domain) === entry) {
-                        secureContextCache.set(domain, {
-                            context,
-                            refreshAt: generatedCert.expiresAt.getTime() - CERT_EXPIRY_BUFFER_MS
-                        });
-                    }
-                    return context;
+                server: ca.generateCertificate(name).then((cert) => {
+                    entry.refreshAt = cert.expiresAt.getTime() - CERT_EXPIRY_BUFFER_MS;
+                    return buildTlsServer(cert);
                 }, (error) => {
-                    // Don't cache failures, so later handshakes can retry immediately
-                    if (secureContextCache.get(domain) === entry) secureContextCache.delete(domain);
+                    // Don't cache failures, so later connections can retry immediately
+                    if (serverCache.get(name) === entry) serverCache.delete(name);
                     throw error;
                 })
             };
-
-            secureContextCache.set(domain, entry);
-            return entry.context;
+            serverCache.set(name, entry);
+            return entry.server;
         };
 
-        const tlsServer = tls.createServer({
-            key: defaultCert.key,
-            cert: defaultCert.cert,
-            ca: [defaultCert.ca],
-            ...ALPNOption,
-            ...(httpsOptions.tlsServerOptions || {}),
-            SNICallback: (domain: string, cb: Function) => {
-                if (options.debug) console.log(`Generating certificate for ${domain}`);
-
-                const result = getSecureContext(domain);
-
-                if (result instanceof Promise) {
-                    result.then((context) => cb(null, context), (error) => {
-                        console.error('Cert generation error', error);
-                        cb(error);
-                    });
-                } else {
-                    cb(null, result);
-                }
-            }
-        });
-
-        if (options.keyLogStream) {
-            tlsServer.on('keylog', (line: string) => {
-                options.keyLogStream?.write(line);
-            });
-        }
-
-        tlsServer.on('secureConnection', (socket: tls.TLSSocket) => {
-            tlsDispatcher.emit('secureConnection', socket);
-        });
-        tlsServer.on('tlsClientError', (error: Error, socket: tls.TLSSocket) => {
-            tlsDispatcher.emit('tlsClientError', error, socket);
-        });
-
-        return tlsServer;
+        await getTlsServer(defaultDomain); // Fail on startup if the CA or default cert are invalid
+        return getTlsServer;
     };
 
-    const defaultTlsServer = options.https
-        ? await createTlsServer(options.https)
+    const defaultTlsServers = options.https
+        ? await buildTlsServerLookup(options.https)
         : undefined;
 
     tlsDispatcher.on('connection', async (socket: net.Socket) => {
-        const caTlsServer = socket[ListenerTlsServer] ?? defaultTlsServer;
-        if (!caTlsServer) {
+        const getTlsServer = socket[ListenerTlsServers] ?? defaultTlsServers;
+        if (!getTlsServer) {
             socket.destroy(); // No HTTPS configured for this connection
             return;
         }
 
         const passedThrough = await analyzeTls(socket);
-        if (!passedThrough) caTlsServer.emit('connection', socket);
+        if (passedThrough) return;
+
+        try {
+            const tlsServer = await getTlsServer(getCertificateName(socket));
+            tlsServer.emit('connection', socket);
+        } catch (e) {
+            console.error('Cert generation error', e);
+            // Reported like any other TLS handshake failure:
+            tlsDispatcher.emit('tlsClientError', e, socket);
+            socket.destroy();
+        }
     });
 
     if (options.socks) {
@@ -529,12 +551,12 @@ export async function createComboServer(options: ComboServerOptions): Promise<Co
         createListener: async (caOptions?: CAOptions) => {
             // The base must not keep its own CA fields, or we'd mix up two different CAs:
             const baseOptions = _.omit(options.https, ['key', 'cert', 'keyPath', 'certPath']);
-            const listenerTlsServer = caOptions
-                ? await createTlsServer({ ...baseOptions, ...caOptions })
+            const listenerTlsServers = caOptions
+                ? await buildTlsServerLookup({ ...baseOptions, ...caOptions })
                 : undefined;
 
             return makeDestroyable(net.createServer((socket) => {
-                if (listenerTlsServer) socket[ListenerTlsServer] = listenerTlsServer;
+                if (listenerTlsServers) socket[ListenerTlsServers] = listenerTlsServers;
                 server.emit('connection', socket);
             }));
         }
@@ -550,7 +572,7 @@ const SOCKET_METADATA = [
     SocketTimingInfo,
     SocketMetadata,
     LastTunnelAddress,
-    ListenerTlsServer
+    ListenerTlsServers
 ] as const;
 
 function inheritSocketDetails(
@@ -568,8 +590,7 @@ function inheritSocketDetails(
 
     for (let fieldName of SOCKET_METADATA) {
         if (target[fieldName] === undefined) {
-            // The listener's TLS server is inherited directly, not cloned:
-            if (typeof source[fieldName] === 'object' && fieldName !== ListenerTlsServer) {
+            if (typeof source[fieldName] === 'object') {
                 (target as any)[fieldName] = _.cloneDeep(source[fieldName]);
             } else {
                 (target as any)[fieldName] = source[fieldName];

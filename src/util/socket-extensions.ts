@@ -18,7 +18,12 @@ export const SocketMetadata = Symbol('socket-metadata');
 export const Expects100Continue = Symbol('expects-100-continue');
 export const UpstreamConnectionAgents = Symbol('upstream-connection-agents');
 export const TlsClientHello = Symbol('tls-client-hello');
-export const ListenerTlsServer = Symbol('listener-tls-server');
+export const ListenerTlsServers = Symbol('listener-tls-servers');
+
+/**
+ * Gets the TLS server for a certificate name (or the default certificate, if undefined).
+ */
+export type TlsServerLookup = (certificateName: string | undefined) => Promise<tls.Server>;
 export const Http2ClientProfile = Symbol('http2-client-profile');
 
 /** The connection-level settings an HTTP/2 client opened its connection with. */
@@ -102,10 +107,10 @@ declare module 'net' {
         [UpstreamConnectionAgents]?: UpstreamConnectionAgentMap;
 
         /**
-         * The custom TLS server for connections on an extra port, using a custom CA config.
+         * The custom TLS servers for connections on an extra port, using a custom CA config.
          * If unset, the main TLS configuration is used.
          */
-        [ListenerTlsServer]?: tls.Server;
+        [ListenerTlsServers]?: TlsServerLookup;
     }
 }
 

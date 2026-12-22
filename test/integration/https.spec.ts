@@ -1,4 +1,5 @@
 import * as tls from 'tls';
+import * as crypto from 'crypto';
 import * as http from 'http';
 import * as https from 'https';
 import * as http2 from 'http2';
@@ -6,11 +7,12 @@ import * as fs from 'fs/promises';
 import * as tmp from 'tmp-promise';
 import WebSocket from 'isomorphic-ws';
 
-import { getLocal, Mockttp } from "../..";
+import { getLocal, Mockttp, TlsHandshakeFailure } from "../..";
 import {
     expect,
     nodeOnly,
     delay,
+    getDeferred,
     openConnectTunnel,
     openRawTlsSocket,
     http2ProxyRequest,
@@ -145,6 +147,70 @@ describe("When configured for HTTPS", () => {
 
                 expect(cert.subject.CN).to.equal('MiXeD-Case.Example');
                 expect(cert.subjectaltname).to.equal('DNS:MiXeD-Case.Example');
+            });
+
+            it("should generate certificates for IPs in CONNECT tunnels, where clients send no SNI", async () => {
+                // Verified against the IP, as clients would:
+                const ipv4Socket = await openRawTlsSocket(await openConnectTunnel(server, '127.0.0.1:443'), {
+                    host: '127.0.0.1',
+                    servername: ''
+                });
+                expect(ipv4Socket.getPeerCertificate().subjectaltname).to.equal('IP Address:127.0.0.1');
+                ipv4Socket.destroy();
+
+                // Node 22's checkServerIdentity rejects all IPv6 certs, so we check this one directly:
+                const ipv6Socket = await openRawTlsSocket(await openConnectTunnel(server, '[::1]:443'), {
+                    host: '::1',
+                    servername: '',
+                    rejectUnauthorized: false
+                });
+                const ipv6Cert = new crypto.X509Certificate(ipv6Socket.getPeerCertificate().raw);
+                expect(ipv6Cert.checkIP('::1')).to.equal('::1');
+                ipv6Socket.destroy();
+            });
+
+            it("should report TLS errors for names that can't have certificates", async () => {
+                const tlsError = getDeferred<TlsHandshakeFailure>();
+                await server.on('tls-client-error', (error) => tlsError.resolve(error));
+
+                // Certificates can't cover underscores, other than in wildcarded subdomains:
+                const tlsSocket = tls.connect({
+                    host: 'localhost',
+                    port: server.port,
+                    servername: 'a_b.com',
+                    rejectUnauthorized: false
+                });
+                await new Promise((resolve) => tlsSocket.once('error', resolve));
+
+                expect((await tlsError).tlsMetadata.sniHostname).to.equal('a_b.com');
+            });
+
+            it("should use the default certificate for unparseable CONNECT targets", async () => {
+                const tlsSocket = await openRawTlsSocket(await openConnectTunnel(server, '1.2.3.4:abc'), {
+                    servername: '',
+                    rejectUnauthorized: false
+                });
+                expect(tlsSocket.getPeerCertificate().subjectaltname).to.equal('DNS:test.example');
+                tlsSocket.destroy();
+            });
+
+            it("should generate certificates for default domains that are IPs", async () => {
+                const ipServer = getLocal({
+                    https: {
+                        keyPath: './test/fixtures/test-ca.key',
+                        certPath: './test/fixtures/test-ca.pem',
+                        defaultDomain: '127.0.0.1'
+                    }
+                });
+                await ipServer.start();
+
+                try {
+                    const tlsSocket = await openRawTlsSocket(ipServer, { host: '127.0.0.1', servername: '' });
+                    expect(tlsSocket.getPeerCertificate().subjectaltname).to.equal('IP Address:127.0.0.1');
+                    tlsSocket.destroy();
+                } finally {
+                    await ipServer.stop();
+                }
             });
 
         });
