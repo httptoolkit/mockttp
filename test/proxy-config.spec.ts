@@ -73,4 +73,58 @@ describe("No-proxy parsing", () => {
             matchesNoProxy("localhost", 80, ["127.0.0.1"])
         ).to.equal(false);
     });
+
+    it("should ignore empty or whitespace-only entries", () => {
+        expect(
+            matchesNoProxy("example.com", 80, [""])
+        ).to.equal(false);
+        expect(
+            matchesNoProxy("example.com", 80, ["   "])
+        ).to.equal(false);
+    });
+
+    it("should match wildcard entry", () => {
+        expect(
+            matchesNoProxy("example.com", 80, ["*"])
+        ).to.equal(true);
+    });
+
+    it("should not match unrelated hosts against an IPv6 address", () => {
+        expect(
+            matchesNoProxy("example.com", 80, ["::1"])
+        ).to.equal(false);
+        expect(
+            matchesNoProxy("example.com", 80, ["[::1]"])
+        ).to.equal(false);
+        expect(
+            matchesNoProxy("example.com", 8080, ["[::1]:8080"])
+        ).to.equal(false);
+    });
+
+    it("should match IPv6 addresses with or without brackets", () => {
+        expect(
+            matchesNoProxy("::1", 80, ["::1"])
+        ).to.equal(true);
+        expect(
+            matchesNoProxy("[::1]", 80, ["::1"])
+        ).to.equal(true);
+        expect(
+            matchesNoProxy("::1", 80, ["[::1]"])
+        ).to.equal(true);
+        expect(
+            matchesNoProxy("[::1]", 80, ["[::1]"])
+        ).to.equal(true);
+    });
+
+    it("should match bracketed IPv6 addresses with a port", () => {
+        expect(
+            matchesNoProxy("[::1]", 8080, ["[::1]:8080"])
+        ).to.equal(true);
+        expect(
+            matchesNoProxy("::1", 8080, ["[::1]:8080"])
+        ).to.equal(true);
+        expect(
+            matchesNoProxy("[::1]", 80, ["[::1]:8080"])
+        ).to.equal(false);
+    });
 });
