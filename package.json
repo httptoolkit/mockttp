@@ -188,7 +188,7 @@
     "milliparsec": "^5.1.1",
     "native-duplexpair": "^1.0.0",
     "parse-multipart-data": "^1.4.0",
-    "read-tls-client-hello": "^2.0.0",
+    "read-tls-client-hello": "^2.1.0",
     "semver": "^7.5.3",
     "socks-proxy-agent": "^8.0.5",
     "tslib": "^2.8.1",
