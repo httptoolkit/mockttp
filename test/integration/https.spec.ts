@@ -223,8 +223,8 @@ describe("When configured for HTTPS", () => {
                     certPath: './test/fixtures/test-ca.pem',
                     tlsPassthrough: [
                         { hostname: 'example.testserver.host' },
-                        // A convenient server that doesn't require SNI to serve the right cert:
-                        { hostname: 'ip-api.com' }
+                        // For tunnels to a local server, which can't use SNI:
+                        { hostname: '127.0.0.1' }
                     ]
                 }
             });
@@ -308,16 +308,28 @@ describe("When configured for HTTPS", () => {
             });
 
             it("bypasses Mockttp for TLS connections inside matching HTTP/1 CONNECT tunnel", async () => {
-                const tunnel = await openConnectTunnel(server, 'ip-api.com:443');
+                // A TLS server with its own certificate, unlike any that Mockttp would generate:
+                const targetServer = tls.createServer({
+                    key: await fs.readFile('./test/fixtures/untrusted-ca.key'),
+                    cert: await fs.readFile('./test/fixtures/untrusted-ca.pem')
+                }, (socket) => socket.end());
+                await new Promise<void>((resolve) => targetServer.listen(0, '127.0.0.1', resolve));
 
-                const tlsSocket = await openRawTlsSocket(tunnel, {
-                    host: 'ip-api.com',
-                    servername: '' // No SNI used here!
-                });
+                try {
+                    const { port } = targetServer.address() as { port: number };
+                    const tunnel = await openConnectTunnel(server, `127.0.0.1:${port}`);
 
-                const cert = tlsSocket.getPeerCertificate();
-                expect(cert.subject.CN).to.equal('*.ip-api.com');
-                expect(cert.issuer.O).to.include('Sectigo Limited');
+                    const tlsSocket = await openRawTlsSocket(tunnel, {
+                        host: '127.0.0.1', // No SNI sent for IPs
+                        rejectUnauthorized: false
+                    });
+
+                    const cert = tlsSocket.getPeerCertificate();
+                    expect(cert.subject.CN).to.equal('HTTP Toolkit Untrusted Test Certificate');
+                    tlsSocket.destroy();
+                } finally {
+                    targetServer.close();
+                }
             });
 
             it("still handles matching CONNECT-tunnelled plain-HTTP requests", async () => {
