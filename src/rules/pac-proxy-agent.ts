@@ -193,11 +193,11 @@ export class PacProxyAgent extends Agent {
         }
 
         const proxyUrl = `${scheme}://${target}`;
-        const proxyOptions = this.ca ? { ca: this.ca } : {};
+        // The CA is only used for TLS connections to HTTPS proxies:
         const proxyAgent: { connect(req: http.ClientRequest, opts: AgentConnectOpts): Promise<Duplex> } =
             scheme.startsWith('socks')
-                ? new SocksProxyAgent(proxyUrl, proxyOptions)
-                : new ConnectProxyAgent(proxyUrl, proxyOptions);
+                ? new SocksProxyAgent(proxyUrl)
+                : new ConnectProxyAgent(proxyUrl, this.ca ? { ca: this.ca } : {});
 
         const connection = proxyAgent.connect(req, opts);
         let timer: ReturnType<typeof setTimeout> | undefined;

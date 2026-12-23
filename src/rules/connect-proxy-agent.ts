@@ -16,7 +16,7 @@ interface ProxyConnectResponse {
  * When a proxy refuses a CONNECT, https-proxy-agent replays the proxy's response as if the
  * target had sent it, unauthenticated even for HTTPS targets. We fail the connection instead.
  */
-export class ConnectProxyAgent extends HttpsProxyAgent {
+export class ConnectProxyAgent extends HttpsProxyAgent<string> {
     async connect(req: http.ClientRequest, opts: AgentConnectOpts): Promise<net.Socket> {
         let response: ProxyConnectResponse | undefined;
         const onProxyConnect = (connect: ProxyConnectResponse) => { response = connect; };

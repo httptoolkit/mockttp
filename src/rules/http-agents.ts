@@ -86,7 +86,7 @@ function getOrCreateConnectionAgent<T extends { destroy(): void }>(
 }
 
 const buildConnectProxyAgent = (href: string, opts?: http.AgentOptions) => new ConnectProxyAgent(href, opts);
-const buildSocksProxyAgent = (href: string, opts?: any) => new SocksProxyAgent(href, opts);
+const buildSocksProxyAgent = (href: string, opts?: http.AgentOptions) => new SocksProxyAgent(href, opts);
 const buildPacProxyAgent = (href: string, opts?: PacProxyAgentOptions) => new PacProxyAgent(href, opts);
 
 const ProxyAgentFactoryMap = {
