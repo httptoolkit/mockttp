@@ -177,7 +177,8 @@ export async function createComboServer(options: ComboServerOptions): Promise<Co
     const analyzeTls = buildTlsAnalyzer(
         options.https?.tlsPassthrough,
         options.https?.tlsInterceptOnly,
-        options.tlsPassthroughListener
+        options.tlsPassthroughListener,
+        (socket, error) => tlsDispatcher.emit('tlsClientError', error, socket)
     );
 
     /**
@@ -304,8 +305,8 @@ export async function createComboServer(options: ComboServerOptions): Promise<Co
             return;
         }
 
-        const passedThrough = await analyzeTls(socket);
-        if (passedThrough) return;
+        const handled = await analyzeTls(socket);
+        if (handled) return;
 
         try {
             const tlsServer = await getTlsServer(getCertificateName(socket));
@@ -599,16 +600,22 @@ function inheritSocketDetails(
     }
 }
 
+// The hello arrives straight after the first TLS byte (which is what routes a socket here), but
+// without a limit, a client that stalls partway through could hold its socket open forever:
+const CLIENT_HELLO_TIMEOUT_MS = 30_000;
+
 /**
  * Takes tls passthrough configuration (may be empty) and builds an analyzer which parses the client
  * hello of each TLS socket, attaching its metadata to the socket, and passes matching sockets to the
- * given passthrough listener. Resolves true if the socket was passed through (so TLS setup should not
- * continue).
+ * given passthrough listener. Sockets that don't send a hello in time are reported and destroyed.
+ * Resolves true if the socket was handled here (passed through or destroyed), so TLS setup should
+ * not continue.
  */
 function buildTlsAnalyzer(
     passthroughList: Required<MockttpHttpsOptions>['tlsPassthrough'] | undefined,
     interceptOnlyList: Required<MockttpHttpsOptions>['tlsInterceptOnly'] | undefined,
-    passthroughListener: (socket: net.Socket, hostname: string, port?: number) => void
+    passthroughListener: (socket: net.Socket, hostname: string, port?: number) => void,
+    helloTimeoutListener: (socket: net.Socket, error: Error) => void
 ) {
     if (passthroughList && interceptOnlyList){
         throw new Error('Cannot use both tlsPassthrough and tlsInterceptOnly options at the same time.');
@@ -617,8 +624,17 @@ function buildTlsAnalyzer(
     const interceptOnlyPatterns = interceptOnlyList?.map(({ hostname }) => new URLPattern(`https://${hostname}`));
 
     return async (socket: net.Socket): Promise<boolean> => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-            const helloData = await readTlsClientHello(socket);
+            const helloData = await Promise.race([
+                readTlsClientHello(socket),
+                new Promise<never>((_resolve, reject) => {
+                    timer = setTimeout(() => reject(new CustomError(
+                        'Timed out waiting for TLS client hello',
+                        { code: 'ERR_TLS_HANDSHAKE_TIMEOUT' }
+                    )), CLIENT_HELLO_TIMEOUT_MS);
+                })
+            ]);
 
             const sniHostname = getExtensionData(helloData, 'sni')?.serverName;
 
@@ -648,11 +664,19 @@ function buildTlsAnalyzer(
                 return true; // Do not continue with TLS
             }
         } catch (e) {
+            if (e instanceof CustomError && e.code === 'ERR_TLS_HANDSHAKE_TIMEOUT') {
+                helloTimeoutListener(socket, e);
+                socket.destroy();
+                return true; // Do not continue with TLS
+            }
+
             if (!(e instanceof NonTlsError)) { // Don't even warn for non-TLS traffic
                 console.warn(`TLS client hello data not available for TLS connection from ${
                     socket.remoteAddress ?? 'unknown address'
                 }: ${(e as Error).message ?? e}`);
             }
+        } finally {
+            clearTimeout(timer);
         }
 
         // Didn't match a passthrough hostname - continue with TLS setup
