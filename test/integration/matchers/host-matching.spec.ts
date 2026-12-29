@@ -99,6 +99,26 @@ describe("Hostname matching", function () {
 
     describe("with forHostname", () => {
 
+        it("should match a hostname regex repeatedly with its flags, ignoring the port", async () => {
+            await server.forGet()
+                .forHostname(/^TEST\.localhost$/gi)
+                .thenReply(200, "matched");
+
+            const url = `http://test.localhost:${server.port}/path`;
+            await expect(fetch(url)).to.have.responseText("matched");
+            await expect(fetch(url)).to.have.responseText("matched");
+        });
+
+        it("should not match a hostname regex against the path or query", async () => {
+            await server.forGet()
+                .forHostname(/test\.localhost/)
+                .thenReply(200, "matched");
+
+            await expect(
+                fetch(`http://localhost:${server.port}/test.localhost?host=test.localhost`)
+            ).to.not.have.responseText("matched");
+        });
+
         it("should match requests for exact hostname matches", async () => {
             await server.forGet()
                 .forHostname('test.localhost')
