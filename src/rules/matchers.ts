@@ -153,6 +153,27 @@ export class HostnameMatcher extends Serializable implements RequestMatcher {
     }
 }
 
+export class RegexHostnameMatcher extends Serializable implements RequestMatcher {
+    readonly type = 'regex-hostname';
+
+    readonly regexSource: string;
+    readonly regexFlags: string;
+
+    constructor(regex: RegExp) {
+        super();
+        this.regexSource = regex.source;
+        this.regexFlags = regex.flags;
+    }
+
+    matches(request: OngoingRequest) {
+        return new RegExp(this.regexSource, this.regexFlags).test(new URL(request.url).hostname);
+    }
+
+    explain() {
+        return `for hostname matching /${unescapeRegexp(this.regexSource)}/${this.regexFlags}`;
+    }
+}
+
 export class PortMatcher extends Serializable implements RequestMatcher {
     readonly type = 'port';
 
@@ -611,6 +632,7 @@ export const MatcherLookup = {
     'protocol': ProtocolMatcher,
     'host': HostMatcher,
     'hostname': HostnameMatcher,
+    'regex-hostname': RegexHostnameMatcher,
     'port': PortMatcher,
     'simple-path': FlexiblePathMatcher,
     'regex-path': RegexPathMatcher,

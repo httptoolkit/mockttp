@@ -1,4 +1,4 @@
-import { isString } from "lodash";
+import { isRegExp, isString } from "lodash";
 import { MaybePromise } from "../main";
 
 import { CompletedRequest, RulePriority } from "../types";
@@ -29,6 +29,7 @@ import {
     HostMatcher,
     CallbackMatcher,
     HostnameMatcher,
+    RegexHostnameMatcher,
     PortMatcher,
     ProtocolMatcher,
     RegexUrlMatcher
@@ -98,11 +99,17 @@ export abstract class BaseRuleBuilder {
 
     /**
      * Match only requests sent to the given hostname, ignoring the port.
+     * Strings match exactly, ignoring case. Regular expressions are tested
+     * against the URL's hostname only, e.g. `/^[^.]+\.example\.com$/i`.
      *
      * @category Matching
      */
-    forHostname(hostname: string): this {
-        this.matchers.push(new HostnameMatcher(hostname));
+    forHostname(hostname: string | RegExp): this {
+        this.matchers.push(
+            isRegExp(hostname)
+                ? new RegexHostnameMatcher(hostname)
+                : new HostnameMatcher(hostname)
+        );
         return this;
     }
 
