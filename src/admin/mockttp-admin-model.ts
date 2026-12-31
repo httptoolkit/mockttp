@@ -130,7 +130,7 @@ export function buildAdminServerModel(
                 if (mockServer.listenerCount(eventName, eventListeners[eventName]) === 0) {
                     mockServer.on(eventName as any, eventListeners[eventName]);
                 }
-                return pubsub.asyncIterator(eventName);
+                return pubsub.asyncIterableIterator(eventName);
             }
         }
     ])));
