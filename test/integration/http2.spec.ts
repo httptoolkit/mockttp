@@ -1413,6 +1413,17 @@ nodeOnly(() => {
                         expect(response.rstCode).to.equal(http2.constants.NGHTTP2_NO_ERROR);
                     });
 
+                    it("reports the client request's httpVersion in beforeResponse", async () => {
+                        let seenHttpVersion: string | undefined;
+                        await forwardedResponse('/body', {
+                            beforeResponse: (_res, req) => {
+                                seenHttpVersion = req.httpVersion;
+                            }
+                        });
+
+                        expect(seenHttpVersion).to.equal('2.0');
+                    });
+
                     it("still sends a body after the headers", async () => {
                         const response = await forwardedResponse('/body');
                         expect(response.headersEnded).to.equal(false);
