@@ -1188,14 +1188,14 @@ nodeOnly(() => {
             afterEach(() => adminServer.stop());
 
             it("should expose events for mock server start & stop", async () => {
-                let startedServers: number[] = [];
-                let stoppedServers: number[] = [];
+                let startedServers: Array<[number, string]> = [];
+                let stoppedServers: Array<[number, string]> = [];
 
-                adminServer.on('mock-session-started', (session) => {
-                    startedServers.push(session.http.getMockServer().port)
+                adminServer.on('mock-session-started', (session, sessionId) => {
+                    startedServers.push([session.http.getMockServer().port, sessionId]);
                 });
-                adminServer.on('mock-session-stopping', (session) => {
-                    stoppedServers.push(session.http.getMockServer().port)
+                adminServer.on('mock-session-stopping', (session, sessionId) => {
+                    stoppedServers.push([session.http.getMockServer().port, sessionId]);
                 });
 
                 expect(startedServers).to.deep.equal([]);
@@ -1203,21 +1203,23 @@ nodeOnly(() => {
 
                 await client1.start();
                 const port1 = client1.port;
-                expect(startedServers).to.deep.equal([port1]);
+                const id1 = getClientSessionId(client1);
+                expect(startedServers).to.deep.equal([[port1, id1]]);
                 expect(stoppedServers).to.deep.equal([]);
 
                 await client2.start();
                 const port2 = client2.port;
-                expect(startedServers).to.deep.equal([port1, port2]);
+                const id2 = getClientSessionId(client2);
+                expect(startedServers).to.deep.equal([[port1, id1], [port2, id2]]);
                 expect(stoppedServers).to.deep.equal([]);
 
                 await client1.stop();
-                expect(startedServers).to.deep.equal([port1, port2]);
-                expect(stoppedServers).to.deep.equal([port1]);
+                expect(startedServers).to.deep.equal([[port1, id1], [port2, id2]]);
+                expect(stoppedServers).to.deep.equal([[port1, id1]]);
 
                 await client2.stop();
-                expect(startedServers).to.deep.equal([port1, port2]);
-                expect(stoppedServers).to.deep.equal([port1, port2]);
+                expect(startedServers).to.deep.equal([[port1, id1], [port2, id2]]);
+                expect(stoppedServers).to.deep.equal([[port1, id1], [port2, id2]]);
             });
 
             it("can handle unexpected subscription disconnections", async () => {
