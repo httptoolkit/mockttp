@@ -43,6 +43,7 @@ import {
     validateHeader,
     updateRawHeaders,
     getHeaderValue,
+    setHeaderValue,
     objectHeadersToFlat
 } from '../../util/header-utils';
 import { streamToBuffer, asBuffer } from '../../util/buffer-utils';
@@ -736,7 +737,7 @@ export class PassThroughStepImpl extends PassThroughStep {
                 );
 
                 if (updatedCLHeader !== undefined) {
-                    headers['content-length'] = updatedCLHeader;
+                    setHeaderValue(headers, 'content-length', updatedCLHeader);
                 }
             }
 
@@ -1146,7 +1147,7 @@ export class PassThroughStepImpl extends PassThroughStep {
                                 if (key.toLowerCase() === 'content-length') delete serverHeaders[key];
                             }
                         } else if (updatedContentLength !== undefined) {
-                            serverHeaders['content-length'] = updatedContentLength;
+                            setHeaderValue(serverHeaders, 'content-length', updatedContentLength);
                         }
                     }
 

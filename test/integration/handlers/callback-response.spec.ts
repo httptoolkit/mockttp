@@ -138,6 +138,19 @@ describe("Callback response handlers", function () {
         expect(await response.text()).to.equal("response body");
     });
 
+    it("should automatically encode callback body data when header names are mixed-case", async () => {
+        await server.forGet("/mocked-endpoint").thenCallback(() => ({
+            statusCode: 200,
+            headers: { 'Content-Encoding': 'gzip' },
+            body: 'response body'
+        }));
+
+        let response = await fetch(server.urlFor("/mocked-endpoint"));
+
+        expect(response.status).to.equal(200);
+        expect(await response.text()).to.equal("response body");
+    });
+
     it("should encode an empty string callback body", async () => {
         await server.forGet("/mocked-endpoint").thenCallback(() => ({
             statusCode: 200,

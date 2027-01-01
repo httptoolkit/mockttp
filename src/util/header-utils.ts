@@ -31,7 +31,12 @@ export const getHeaderValue = (headers: Headers | RawHeaders, targetKey: Lowerca
     if (Array.isArray(headers)) {
         return findRawHeader(headers, targetKey)?.[1];
     } else {
-        const value = headers[targetKey];
+        let value = headers[targetKey];
+        if (value === undefined) {
+            // Header objects are normally lowercase, but user-provided objects may not be:
+            const matchingKey = Object.keys(headers).find(k => k.toLowerCase() === targetKey);
+            if (matchingKey !== undefined) value = headers[matchingKey];
+        }
         if (Array.isArray(value)) {
             return value[0];
         } else {
