@@ -461,6 +461,40 @@ describe("Informational response steps", () => {
 
                 await cleanup(client);
             });
+
+            it("drops HTTP/1-only connection headers from informational responses", async () => {
+                await server.forGet('/x')
+                    .sendInfoResponse(103, {
+                        'Connection': 'keep-alive',
+                        'Keep-Alive': 'timeout=5',
+                        'Proxy-Connection': 'keep-alive',
+                        'Transfer-Encoding': 'chunked',
+                        'Upgrade': 'websocket',
+                        'HTTP2-Settings': 'AAMAAABkAARAAAAAAAIAAAAA',
+                        'TE': 'gzip',
+                        'Link': '</style.css>; rel=preload'
+                    })
+                    .thenReply(200, 'final body');
+
+                const client = http2.connect(server.url);
+                const req = client.request({ ':path': '/x' });
+                const result = await collectHttp2(req);
+
+                expect(result.informational.length).to.equal(1);
+                expect(result.informational[0][':status']).to.equal(103);
+                expect(result.informational[0]['link']).to.equal('</style.css>; rel=preload');
+                expect(result.informational[0]['connection']).to.equal(undefined);
+                expect(result.informational[0]['keep-alive']).to.equal(undefined);
+                expect(result.informational[0]['proxy-connection']).to.equal(undefined);
+                expect(result.informational[0]['transfer-encoding']).to.equal(undefined);
+                expect(result.informational[0]['upgrade']).to.equal(undefined);
+                expect(result.informational[0]['http2-settings']).to.equal(undefined);
+                expect(result.informational[0]['te']).to.equal(undefined);
+                expect(result.response[':status']).to.equal(200);
+                expect(result.body.toString('utf8')).to.equal('final body');
+
+                await cleanup(client);
+            });
         });
 
         describe("forwarded from H1 upstream to H2 client via passthrough", () => {
@@ -493,6 +527,35 @@ describe("Informational response steps", () => {
                 expect(result.informational.length).to.equal(1);
                 expect(result.informational[0][':status']).to.equal(103);
                 expect(result.informational[0]['link']).to.equal('</style.css>; rel=preload');
+                expect(result.response[':status']).to.equal(200);
+                expect(result.body.toString('utf8')).to.equal('final body');
+
+                await cleanup(client);
+            });
+
+            it("drops HTTP/1-only connection headers when forwarding 103 to HTTP/2", async () => {
+                await upstream.forGet('/x')
+                    .sendInfoResponse(103, {
+                        'Connection': 'keep-alive',
+                        'Keep-Alive': 'timeout=5',
+                        'Transfer-Encoding': 'chunked',
+                        'TE': 'gzip, trailers',
+                        'Link': '</style.css>; rel=preload'
+                    })
+                    .thenReply(200, 'final body');
+                await proxy.forGet('/x').thenForwardTo(`http://localhost:${upstream.port}`);
+
+                const client = http2.connect(proxy.url);
+                const req = client.request({ ':path': '/x' });
+                const result = await collectHttp2(req);
+
+                expect(result.informational.length).to.equal(1);
+                expect(result.informational[0][':status']).to.equal(103);
+                expect(result.informational[0]['link']).to.equal('</style.css>; rel=preload');
+                expect(result.informational[0]['te']).to.equal('trailers');
+                expect(result.informational[0]['connection']).to.equal(undefined);
+                expect(result.informational[0]['keep-alive']).to.equal(undefined);
+                expect(result.informational[0]['transfer-encoding']).to.equal(undefined);
                 expect(result.response[':status']).to.equal(200);
                 expect(result.body.toString('utf8')).to.equal('final body');
 

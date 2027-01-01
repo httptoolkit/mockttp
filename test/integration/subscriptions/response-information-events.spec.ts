@@ -112,6 +112,36 @@ nodeOnly(() => {
                 client.close();
             });
 
+            it("omits dropped HTTP/1-only headers from HTTP/2 informational response events", async () => {
+                const seen = getDeferred<InformationalResponse>();
+                await server.on('response-information', (info) => seen.resolve(info));
+
+                await server.forGet('/x')
+                    .sendInfoResponse(103, {
+                        'Connection': 'keep-alive',
+                        'Keep-Alive': 'timeout=5',
+                        'Transfer-Encoding': 'chunked',
+                        'Link': '</a>'
+                    })
+                    .thenReply(200, 'ok');
+
+                const client = http2.connect(server.url);
+                try {
+                    const req = client.request({ ':path': '/x' });
+                    req.resume();
+                    const reqDone = new Promise<void>((resolve) => req.on('end', resolve));
+
+                    const event = await seen;
+                    expect(event.statusCode).to.equal(103);
+                    expect(event.headers).to.deep.equal({ link: '</a>' });
+                    expect(event.rawHeaders).to.deep.equal([['Link', '</a>']]);
+
+                    await reqDone;
+                } finally {
+                    client.close();
+                }
+            });
+
             it("fires for Node's auto 100 Continue on Expect: 100-continue", async () => {
                 const seen = getDeferred<InformationalResponse>();
                 await server.on('response-information', (info) => seen.resolve(info));

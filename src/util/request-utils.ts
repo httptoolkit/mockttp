@@ -629,23 +629,18 @@ export function trackResponse(
     trackedResponse.tags = tags;
 
     trackedResponse.sendInformationalResponse = (status, flatHeaders) => {
-        options.onInformationalResponse(status, flatHeaders);
-
         if (isHttp2(trackedResponse)) {
-            const h2Headers: { [k: string]: string } = { ':status': String(status) };
-            for (let i = 0; i < flatHeaders.length; i += 2) {
-                // H2 header names must be lowercase per RFC 7540.
-                const name = flatHeaders[i].toLowerCase();
-                if (name.startsWith(':')) continue; // Skip pseudo-headers from upstream
-                const value = flatHeaders[i + 1];
-                const existing = h2Headers[name];
-                if (existing === undefined) {
-                    h2Headers[name] = value;
-                } else {
-                    h2Headers[name] = (Array.isArray(existing) ? [...existing, value] : [existing, value]) as any;
-                }
-            }
+            // Transparently drop H2 forbidden headers, which could come from rules aiming to
+            // handle H1 & H2 with a single configuration or H1->H2 passthrough. Without this,
+            // Node throws ERR_HTTP2_INVALID_CONNECTION_HEADERS.
+            const filteredHeaders = dropH2ForbiddenHeaders(pairFlatRawHeaders(flatHeaders))
+                .filter(([name]) => !name.startsWith(':'));
+            const h2Headers: http2.OutgoingHttpHeaders = {
+                ':status': String(status),
+                ...rawHeadersToObject(filteredHeaders)
+            };
             (trackedResponse as unknown as http2.Http2ServerResponse).stream.additionalHeaders(h2Headers);
+            options.onInformationalResponse(status, flattenPairedRawHeaders(filteredHeaders));
         } else {
             // HTTP/1.1: build the raw status-line + headers and use _writeRaw, the same
             // primitive Node's own writeContinue/writeProcessing/writeEarlyHints use.
@@ -658,6 +653,7 @@ export function trackResponse(
             (trackedResponse as unknown as {
                 _writeRaw: (data: string, encoding: BufferEncoding) => void
             })._writeRaw(raw, 'ascii');
+            options.onInformationalResponse(status, flatHeaders);
         }
     };
 
