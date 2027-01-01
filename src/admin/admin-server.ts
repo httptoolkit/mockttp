@@ -437,7 +437,7 @@ export class AdminServer<Plugins extends { [key: string]: AdminPlugin<any, any> 
             if (!running) return;
             running = false;
 
-            this.eventEmitter.emit('mock-session-stopping', plugins);
+            this.eventEmitter.emit('mock-session-stopping', plugins, sessionId);
 
             const session = this.sessions.get(sessionId)!;
             this.sessions.delete(sessionId);
