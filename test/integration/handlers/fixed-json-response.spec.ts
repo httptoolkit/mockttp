@@ -80,4 +80,15 @@ describe("Fixed JSON response handler", function () {
         expect(await response.json()).to.deep.equal({ myVar: 'foo' });
     });
 
+    it("should keep the default header when the user header value is undefined", async () => {
+        await server.forGet('/mocked-endpoint').thenJson(200, { myVar: 'foo' },
+            { 'Content-Type': undefined } as any
+        );
+
+        let response = await fetch(server.urlFor('/mocked-endpoint'));
+
+        expect(response.headers.get('Content-Type')).to.equal('application/json');
+        expect(await response.json()).to.deep.equal({ myVar: 'foo' });
+    });
+
 });

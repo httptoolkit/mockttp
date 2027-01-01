@@ -250,7 +250,11 @@ export class RequestRuleBuilder extends BaseRuleBuilder {
         };
 
         // User-provided headers win, whatever their casing:
-        const userHeaderNames = new Set(Object.keys(headers).map(k => k.toLowerCase()));
+        const userHeaderNames = new Set(
+            Object.keys(headers)
+                .filter(k => headers[k] !== undefined)
+                .map(k => k.toLowerCase())
+        );
         headers = merge(
             pickBy(defaultHeaders, (_v, k) => !userHeaderNames.has(k.toLowerCase())),
             headers
