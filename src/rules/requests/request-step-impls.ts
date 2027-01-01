@@ -1069,7 +1069,7 @@ export class PassThroughStepImpl extends PassThroughStep {
                     originalBody = await streamToBuffer(serverRes.body);
                     let serverHeaders = rawHeadersToObject(serverRawHeaders);
 
-                    let reqHeader = rawHeadersToObjectPreservingCase(rawHeaders);
+                    let reqHeader = rawHeadersToObject(rawHeaders);
                     modifiedRes = await this.beforeResponse({
                         id: clientReq.id,
                         statusCode: serverStatusCode,
@@ -1081,7 +1081,7 @@ export class PassThroughStepImpl extends PassThroughStep {
                         id: clientReq.id,
                         protocol: protocol.replace(/:$/, ''),
                         method: method,
-                        httpVersion: serverRes.httpVersion,
+                        httpVersion: clientReq.httpVersion,
                         url: reqUrl,
                         destination: {
                             hostname: hostname || 'localhost',
@@ -1092,7 +1092,7 @@ export class PassThroughStepImpl extends PassThroughStep {
                         rawHeaders: rawHeaders,
                         timingEvents: clientReq.timingEvents,
                         tags: clientReq.tags,
-                        body: buildBodyReader(reqBodyOverride ? asBuffer(reqBodyOverride) : await clientReq.body.asDecodedBuffer(), reqHeader),
+                        body: buildBodyReader(reqBodyOverride ? asBuffer(reqBodyOverride) : await clientReq.body.asBuffer(), reqHeader),
                         rawTrailers: clientReq.rawTrailers ?? [],
                         trailers: rawHeadersToObject(clientReq.rawTrailers ?? []),
                     });

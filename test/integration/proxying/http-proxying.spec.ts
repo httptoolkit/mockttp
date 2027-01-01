@@ -1246,6 +1246,133 @@ nodeOnly(() => {
                 expect(seenBody).to.equal('replaced');
             });
 
+            it("should see raw and decoded compressed request body in beforeResponse", async () => {
+                await remoteServer.forPost('/').thenReply(200);
+
+                const rawCompressed = zlib.gzipSync('compressed body');
+                let seenRawBody: Buffer | undefined;
+                let seenText: string | undefined;
+
+                await server.forPost(remoteServer.urlFor("/")).thenPassThrough({
+                    beforeResponse: async (_res, req) => {
+                        seenRawBody = req.body.buffer;
+                        seenText = await req.body.getText();
+                    }
+                });
+
+                await request.post(remoteServer.urlFor("/"), {
+                    headers: { 'content-encoding': 'gzip' },
+                    body: rawCompressed
+                });
+
+                expect(seenRawBody).to.deep.equal(rawCompressed);
+                expect(seenText).to.equal('compressed body');
+            });
+
+            it("should not fail beforeResponse when a request has an undecodable content-encoding", async () => {
+                await remoteServer.forPost('/').thenReply(200, 'ok');
+
+                let callbackCalled = false;
+                let seenRawBody: Buffer | undefined;
+                let seenDecoded: Buffer | undefined = Buffer.from('sentinel');
+
+                await server.forPost(remoteServer.urlFor("/")).thenPassThrough({
+                    beforeResponse: async (_res, req) => {
+                        callbackCalled = true;
+                        seenRawBody = req.body.buffer;
+                        seenDecoded = await req.body.getDecodedBuffer();
+                    }
+                });
+
+                const response = await request.post(remoteServer.urlFor("/"), {
+                    headers: { 'content-encoding': 'gzip' },
+                    body: 'not valid gzip'
+                });
+
+                expect(response).to.equal('ok');
+                expect(callbackCalled).to.equal(true);
+                expect(seenRawBody?.toString()).to.equal('not valid gzip');
+                expect(seenDecoded).to.equal(undefined);
+            });
+
+            it("should lowercase request headers in beforeResponse while preserving rawHeaders", async () => {
+                await remoteServer.forPost('/').thenReply(200);
+
+                let seenHeaders: CompletedRequest['headers'] | undefined;
+                let seenRawHeaders: CompletedRequest['rawHeaders'] | undefined;
+                let seenMultipart: Awaited<ReturnType<CompletedRequest['body']['getMultipartFormData']>>;
+
+                await server.forPost(remoteServer.urlFor("/")).thenPassThrough({
+                    beforeResponse: async (_res, req) => {
+                        seenHeaders = req.headers;
+                        seenRawHeaders = req.rawHeaders;
+                        seenMultipart = await req.body.getMultipartFormData();
+                    }
+                });
+
+                const boundary = '----TestBoundary123';
+                const multipartBody = [
+                    `--${boundary}`,
+                    'Content-Disposition: form-data; name="field"',
+                    '',
+                    'value',
+                    `--${boundary}--`,
+                    ''
+                ].join('\r\n');
+
+                await request.post(remoteServer.urlFor("/"), {
+                    headers: {
+                        'X-Custom-Header': 'VALUE',
+                        'Content-Type': `multipart/form-data; boundary=${boundary}`
+                    },
+                    body: multipartBody
+                });
+
+                expect(seenHeaders?.['x-custom-header']).to.equal('VALUE');
+                expect(seenHeaders?.['X-Custom-Header']).to.equal(undefined);
+                expect(seenHeaders?.['content-type']).to.equal(`multipart/form-data; boundary=${boundary}`);
+                expect(seenRawHeaders).to.deep.include(['X-Custom-Header', 'VALUE']);
+                expect(seenMultipart?.map(p => ({ name: p.name, data: p.data.toString() }))).to.deep.equal([
+                    { name: 'field', data: 'value' }
+                ]);
+            });
+
+            it("should decode a replaced request body with Title-Case Content-Encoding in beforeResponse", async () => {
+                await remoteServer.forPost('/').thenReply(200);
+
+                let seenText: string | undefined;
+                await server.forPost(remoteServer.urlFor("/")).thenPassThrough({
+                    transformRequest: { replaceBody: 'replaced' },
+                    beforeResponse: async (_res, req) => {
+                        seenText = await req.body.getText();
+                    }
+                });
+
+                await request.post(remoteServer.urlFor("/"), {
+                    headers: { 'Content-Encoding': 'gzip' },
+                    body: zlib.gzipSync('original')
+                });
+
+                expect(seenText).to.equal('replaced');
+            });
+
+            it("should handle an empty request body in beforeResponse", async () => {
+                await remoteServer.forPost('/').thenReply(200);
+
+                let seenBuffer: Buffer | undefined;
+                let seenText: string | undefined;
+                await server.forPost(remoteServer.urlFor("/")).thenPassThrough({
+                    beforeResponse: async (_res, req) => {
+                        seenBuffer = req.body.buffer;
+                        seenText = await req.body.getText();
+                    }
+                });
+
+                await request.post(remoteServer.urlFor("/"), { body: '' });
+                expect(seenBuffer?.length).to.equal(0);
+                expect(seenText).to.equal('');
+            });
+
             it("should be able to rewrite a response's status", async () => {
                 await remoteServer.forGet('/').thenReply(404);
                 await server.forGet(remoteServer.urlFor("/")).thenPassThrough({
