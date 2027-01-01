@@ -22,7 +22,7 @@ import { isIP, isLocalhostAddress, normalizeIP } from '../util/ip-utils';
 import { CachedDns, dnsLookup, DnsLookupFunction } from '../util/dns';
 import { isMockttpBody, encodeBodyBuffer } from '../util/request-utils';
 import { areFFDHECurvesSupported } from '../util/openssl-compat';
-import { findRawHeaderIndex, getHeaderValue, objectHeadersToRaw } from '../util/header-utils';
+import { findRawHeaderIndex, getHeaderValue, objectHeadersToRaw, setHeaderValue } from '../util/header-utils';
 import {
     buildAbsoluteUrl,
     formatHostAndPort,
@@ -251,7 +251,7 @@ export async function buildOverriddenBody(
 
     let replacementBody: string | Uint8Array | Buffer | CompletedBody | undefined;
     if (callbackResult?.json !== undefined) {
-        headers['content-type'] = 'application/json';
+        setHeaderValue(headers, 'content-type', 'application/json');
         replacementBody = JSON.stringify(callbackResult?.json);
     } else {
         replacementBody = callbackResult?.body;
@@ -313,10 +313,10 @@ function deriveUrlLinkedHeader(
     headerName: 'host' | ':authority' | ':scheme',
     expectedValue: string // The inferred 'correct' value from the URL
 ) {
-    const replacementValue = replacementHeaders?.[headerName];
+    const replacementValue = replacementHeaders && getHeaderValue(replacementHeaders, headerName);
 
     if (replacementValue !== undefined) {
-        if (replacementValue !== expectedValue && replacementValue === originalHeaders[headerName]) {
+        if (replacementValue !== expectedValue && replacementValue === getHeaderValue(originalHeaders, headerName)) {
             // If you rewrite the URL-based header wrongly, by explicitly setting it to the
             // existing value, we accept it but print a warning. This would be easy to
             // do if you mutate the existing headers, for example, and ignore the host.

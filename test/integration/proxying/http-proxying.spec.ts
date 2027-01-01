@@ -584,6 +584,22 @@ nodeOnly(() => {
                 expect(response).to.equal("GET");
             });
 
+            it("should use a mixed-case Host header from beforeRequest without duplicating it", async () => {
+                const endpoint = await remoteServer.forGet('/').thenReply(200, 'ok');
+
+                await server.forGet(remoteServer.urlFor("/")).thenPassThrough({
+                    beforeRequest: (req) => ({
+                        headers: { ..._.omit(req.headers, 'host'), 'Host': 'custom.example' }
+                    })
+                });
+
+                await request.get(remoteServer.urlFor("/"));
+
+                const seen = await endpoint.getSeenRequests();
+                expect(seen[0].rawHeaders.filter(([k]) => k.toLowerCase() === 'host'))
+                    .to.deep.equal([['Host', 'custom.example']]);
+            });
+
             it("should be able to rewrite a request's method", async () => {
                 await remoteServer.forGet('/').thenReply(200, 'GET');
                 await remoteServer.forPost('/').thenReply(200, 'POST');

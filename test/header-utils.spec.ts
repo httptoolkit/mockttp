@@ -2,11 +2,39 @@ import {
     dropH2ForbiddenHeaders,
     h1HeadersToH2,
     h2HeadersToH1,
+    getHeaderValue,
+    setHeaderValue,
     updateRawHeaders
 } from "../src/util/header-utils";
 import { expect } from "./test-utils";
 
 describe("Header utils", () => {
+
+    describe("getHeaderValue", () => {
+
+        it("finds lowercase header object keys", () => {
+            expect(getHeaderValue({ 'content-length': '5' }, 'content-length')).to.equal('5');
+        });
+
+        it("finds header object keys case-insensitively", () => {
+            expect(getHeaderValue({ 'Content-Length': '5' }, 'content-length')).to.equal('5');
+            expect(getHeaderValue({ 'Transfer-Encoding': ['chunked'] }, 'transfer-encoding')).to.equal('chunked');
+        });
+
+        it("returns undefined for missing headers", () => {
+            expect(getHeaderValue({ 'Foo': 'bar' }, 'content-length')).to.equal(undefined);
+        });
+
+        it("finds raw headers case-insensitively", () => {
+            expect(getHeaderValue([['Content-Length', '5']], 'content-length')).to.equal('5');
+        });
+
+        it("does not leave duplicate keys after setHeaderValue on a mixed-case object", () => {
+            const headers = { 'Content-Length': '1' };
+            setHeaderValue(headers, 'content-length', '5');
+            expect(headers).to.deep.equal({ 'Content-Length': '5' });
+        });
+    });
 
     describe("updateRawHeaders", () => {
 
@@ -274,5 +302,6 @@ describe("Header utils", () => {
         });
 
     });
+
 
 });
