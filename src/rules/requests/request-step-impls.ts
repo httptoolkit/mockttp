@@ -197,9 +197,8 @@ async function writeResponseFromCallback(
     response: OngoingResponse
 ) {
     if (result.json !== undefined) {
-        result.headers = Object.assign(result.headers || {}, {
-            'Content-Type': 'application/json'
-        });
+        result.headers = result.headers || {};
+        setHeaderValue(result.headers, 'Content-Type', 'application/json');
         result.body = JSON.stringify(result.json);
         delete result.json;
     }
@@ -707,11 +706,11 @@ export class PassThroughStepImpl extends PassThroughStep {
 
             // We need to make sure the Host/:authority header is updated correctly - following the user's returned value if
             // they provided one, but updating it if not to match the effective target URL of the request:
-            Object.assign(headers,
-                isH2Downstream
-                    ? getH2HeadersAfterModification(reqUrl, clientHeaders, modifiedReq?.headers)
-                    : { 'host': getHostAfterModification(reqUrl, clientHeaders, modifiedReq?.headers) }
-            );
+            if (isH2Downstream) {
+                Object.assign(headers, getH2HeadersAfterModification(reqUrl, clientHeaders, modifiedReq?.headers));
+            } else {
+                setHeaderValue(headers, 'host', getHostAfterModification(reqUrl, clientHeaders, modifiedReq?.headers));
+            }
 
             validateCustomHeaders(
                 clientHeaders,

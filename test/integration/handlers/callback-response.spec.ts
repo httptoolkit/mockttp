@@ -151,6 +151,19 @@ describe("Callback response handlers", function () {
         expect(await response.text()).to.equal("response body");
     });
 
+    it("should not duplicate a mixed-case Content-Type header when using json", async () => {
+        await server.forGet("/mocked-endpoint").thenCallback(() => ({
+            statusCode: 200,
+            headers: { 'content-TYPE': 'text/plain' },
+            json: { a: 1 }
+        }));
+
+        let response = await fetch(server.urlFor("/mocked-endpoint"));
+
+        expect(response.headers.get('content-type')).to.equal('application/json');
+        expect(await response.json()).to.deep.equal({ a: 1 });
+    });
+
     it("should encode an empty string callback body", async () => {
         await server.forGet("/mocked-endpoint").thenCallback(() => ({
             statusCode: 200,
