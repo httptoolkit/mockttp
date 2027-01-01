@@ -69,4 +69,15 @@ describe("Fixed JSON response handler", function () {
         expect(await response.json()).to.deep.equal({"myVar":"foo"});
     });
 
+    it("should not duplicate a default header overridden with different casing", async () => {
+        await server.forGet('/mocked-endpoint').thenJson(200, { myVar: 'foo' },
+            { 'content-type': 'application/vnd.api+json' }
+        );
+
+        let response = await fetch(server.urlFor('/mocked-endpoint'));
+
+        expect(response.headers.get('Content-Type')).to.equal('application/vnd.api+json');
+        expect(await response.json()).to.deep.equal({ myVar: 'foo' });
+    });
+
 });

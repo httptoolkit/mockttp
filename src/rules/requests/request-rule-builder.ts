@@ -1,4 +1,4 @@
-import { merge, isString, isBuffer } from "lodash";
+import { merge, isString, isBuffer, pickBy } from "lodash";
 import { Readable } from 'stream';
 import { MaybePromise } from '@httptoolkit/util';
 
@@ -240,14 +240,21 @@ export class RequestRuleBuilder extends BaseRuleBuilder {
     thenJson(status: number, data: object, headers: Headers = {}): Promise<MockedEndpoint> {
         const jsonData = JSON.stringify(data);
 
-        headers = merge({
+        const defaultHeaders: Headers = {
             'Content-Type': 'application/json',
 
             'Content-Length': byteLength(jsonData).toString(),
             'Connection': 'keep-alive'
             // ^ Neither strictly required, but without both Node will close the server
             // connection after the response is sent, which can confuse clients.
-        }, headers);
+        };
+
+        // User-provided headers win, whatever their casing:
+        const userHeaderNames = new Set(Object.keys(headers).map(k => k.toLowerCase()));
+        headers = merge(
+            pickBy(defaultHeaders, (_v, k) => !userHeaderNames.has(k.toLowerCase())),
+            headers
+        );
 
         this.steps.push(new FixedResponseStep(status, undefined, jsonData, headers));
 

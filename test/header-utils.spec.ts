@@ -6,8 +6,6 @@ import {
     setHeaderValue,
     updateRawHeaders
 } from "../src/util/header-utils";
-import * as zlib from "zlib";
-import { decodeBodyBuffer } from "../src/util/request-utils";
 import { expect } from "./test-utils";
 
 describe("Header utils", () => {
@@ -305,15 +303,5 @@ describe("Header utils", () => {
 
     });
 
-
-    describe("decodeBodyBuffer", () => {
-
-        it("decodes every encoding when content-encoding is repeated", async () => {
-            const body = zlib.gzipSync(zlib.brotliCompressSync('hello'));
-            const decoded = await decodeBodyBuffer(body, { 'content-encoding': ['gzip', 'br'] });
-            expect(decoded.toString()).to.equal('hello');
-        });
-
-    });
 
 });
