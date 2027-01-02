@@ -18,7 +18,9 @@ import {
     Mockttp,
     CompletedRequest,
     MOCKTTP_PARAM_REF,
-    CompletedResponse
+    CompletedResponse,
+    matchers,
+    requestSteps
 } from "../..";
 import {
     expect,
@@ -504,6 +506,71 @@ nodeOnly(() => {
                 await expect(response1).to.have.responseText('Hello');
                 await expect(response2).to.have.status(200);
                 await expect(response2).to.have.responseText('World');
+            });
+
+            it("should match multipart form data against binary content", async () => {
+                const content = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+
+                await remoteServer.forPost('/uint8array').withMultipartForm({ content }).thenReply(200);
+                await remoteServer.forPost('/buffer').withMultipartForm({ content: Buffer.from(content) }).thenReply(200);
+                await remoteServer.forPost('/empty').withMultipartForm({ content: new Uint8Array() }).thenReply(200);
+
+                const sendFile = async (path: string, fileContent: Uint8Array) => {
+                    const form = new globalThis.FormData();
+                    form.append('file', new Blob([fileContent as Uint8Array<ArrayBuffer>]), 'image.png');
+                    const response = await fetch(remoteServer.urlFor(path), { method: 'POST', body: form });
+                    return response.status;
+                };
+
+                const otherContent = new Uint8Array([1, 2, 3]);
+
+                expect(await sendFile('/uint8array', content)).to.equal(200);
+                expect(await sendFile('/uint8array', otherContent)).to.equal(503);
+                expect(await sendFile('/buffer', content)).to.equal(200);
+                expect(await sendFile('/buffer', otherContent)).to.equal(503);
+                expect(await sendFile('/empty', new Uint8Array())).to.equal(200);
+                expect(await sendFile('/empty', otherContent)).to.equal(503);
+            });
+
+            it("should send fixed responses with binary data", async () => {
+                const data = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+
+                await remoteServer.addRequestRules(
+                    ...[data, Buffer.from(data), new Uint8Array()].map((responseData, i) => ({
+                        matchers: [new matchers.FlexiblePathMatcher(`/${i}`)],
+                        steps: [new requestSteps.FixedResponseStep(200, undefined, responseData)]
+                    }))
+                );
+
+                const getBody = async (path: string) => {
+                    const response = await fetch(remoteServer.urlFor(path));
+                    expect(response.status).to.equal(200);
+                    return Buffer.from(await response.arrayBuffer()).toString('hex');
+                };
+
+                expect(await getBody('/0')).to.equal('89504e4700ff');
+                expect(await getBody('/1')).to.equal('89504e4700ff');
+                expect(await getBody('/2')).to.equal('');
+            });
+
+            it("should reject websockets with a buffer body", async () => {
+                await remoteServer.forAnyWebSocket().thenRejectConnection(
+                    401, "Forbidden", { 'content-type': 'image/png' }, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff])
+                );
+
+                const ws = new WebSocket(remoteServer.url.replace('http', 'ws'));
+                const body = await new Promise<Buffer>((resolve, reject) => {
+                    ws.addEventListener('open', () => reject(new Error('Should not open')));
+                    ws.on('error', reject);
+                    ws.on('unexpected-response', (_req, res) => {
+                        const chunks: Buffer[] = [];
+                        res.on('data', (chunk) => chunks.push(chunk));
+                        res.on('end', () => resolve(Buffer.concat(chunks)));
+                        res.on('error', reject);
+                    });
+                });
+
+                expect(body.toString('hex')).to.equal('89504e4700ff');
             });
 
             it("should let you verify requests as normal", async () => {

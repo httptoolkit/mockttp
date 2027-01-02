@@ -40,7 +40,8 @@ import {
     DelayStepImpl,
     ResetConnectionStepImpl,
     TimeoutStepImpl,
-    WaitForRequestBodyStepImpl
+    WaitForRequestBodyStepImpl,
+    isSerializedBuffer
 } from '../requests/request-step-impls';
 import { getDefaultPort, getEffectivePort, parseRequestUrl } from '../../util/url';
 import { resetOrDestroy } from '../../util/socket-util';
@@ -639,7 +640,12 @@ export class RejectWebSocketStepImpl extends RejectWebSocketStep {
 
     async handle(req: OngoingRequest, socket: net.Socket) {
         socket.write(rawResponse(this.statusCode, this.statusMessage, objectHeadersToRaw(this.headers)));
-        if (this.body) socket.end(this.body);
+
+        const body = isSerializedBuffer(this.body)
+            ? Buffer.from(this.body.data)
+            : this.body;
+        if (body) socket.end(body);
+
         socket.destroy();
     }
 
