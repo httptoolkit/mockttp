@@ -21,6 +21,7 @@ import { extractMultipartBoundary, waitForCompletedRequest } from '../util/reque
 import { Serializable, ClientServerChannel } from "../serialization/serialization";
 import { MockttpDeserializationOptions } from "../rules/rule-deserialization";
 import { SerializedBody, withDeserializedBodyReader, withSerializedBodyReader } from '../serialization/body-serialization';
+import { asBuffer } from '../util/buffer-utils';
 import { Replace } from '../util/type-utils';
 
 export interface RequestMatcher extends Explainable, Serializable {
@@ -404,6 +405,21 @@ export class MultipartFormDataMatcher extends Serializable implements RequestMat
 
     explain() {
         return `with multipart form data matching ${JSON.stringify(this.matchConditions)}`;
+    }
+
+    /**
+     * @internal
+     */
+    serialize(_channel: ClientServerChannel): unknown {
+        return {
+            ...this,
+            // Buffers can be read back from their JSON format, but plain Uint8Arrays can't
+            matchConditions: this.matchConditions.map((condition) =>
+                ArrayBuffer.isView(condition.content)
+                    ? { ...condition, content: asBuffer(condition.content) }
+                    : condition
+            )
+        };
     }
 }
 

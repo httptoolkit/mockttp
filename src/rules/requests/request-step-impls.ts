@@ -148,7 +148,7 @@ export {
 }
 
 
-function isSerializedBuffer(obj: any): obj is SerializedBuffer {
+export function isSerializedBuffer(obj: any): obj is SerializedBuffer {
     return obj?.type === 'Buffer' && !!obj.data;
 }
 

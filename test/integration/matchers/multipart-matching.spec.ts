@@ -110,6 +110,21 @@ describe("Multipart form data matching", function () {
         ).to.have.responseText("matched");
     });
 
+    it("should match requests by uploaded file Uint8Array content", async () => {
+        const content = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+
+        await server.forPost("/")
+            .withMultipartForm({ content })
+            .thenReply(200, "matched");
+
+        let form = new FormData();
+        form.set('file-upload', new File([content], 'my-file.png'));
+
+        return expect(
+            fetchWithMultipartForm(server.url, form)
+        ).to.have.responseText("matched");
+    });
+
     it("shouldn't match requests with the wrong field name", async () => {
         await server.forPost("/")
             .withMultipartForm(

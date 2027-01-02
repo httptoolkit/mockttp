@@ -296,6 +296,17 @@ export class FixedResponseStep extends Serializable implements RequestStepDefini
             (this.data ? ` and body "${this.data}"` : "") +
             (this.trailers ? `then trailers ${JSON.stringify(this.trailers)}` : "");
     }
+
+    /**
+     * @internal
+     */
+    serialize(_channel: ClientServerChannel): unknown {
+        return {
+            ...this,
+            // Buffers can be read back from their JSON format, but plain Uint8Arrays can't
+            data: ArrayBuffer.isView(this.data) ? asBuffer(this.data) : this.data
+        };
+    }
 }
 
 /**
